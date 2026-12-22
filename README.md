@@ -25,17 +25,16 @@
 >
 > YouTube Music is region-restricted. If the service is unavailable in your region, you may need a [VPN or proxy in a supported region](https://one.one.one.one/) to use the app. [Changing your DNS](https://developers.cloudflare.com/1.1.1.1/setup/) can bypass some blocks.
 
-<!--
 <div align="center">
 
 <h2>Screenshots</h2>
 
-<img src="assets/screenshots/android_player.png" alt="Android player" width="30%" />
-<img src="assets/screenshots/android_lyrics.png" alt="Android lyrics" width="30%" />
-<img src="assets/screenshots/android_recognition.png" alt="Song recognition" width="30%" />
+<img src="assets/screenshots/android_home.jpg" alt="Home screen" width="23%" />
+<img src="assets/screenshots/android_library.jpg" alt="Library screen" width="23%" />
+<img src="assets/screenshots/android_player.jpg" alt="Player screen" width="23%" />
+<img src="assets/screenshots/android_lyrics.jpg" alt="Lyrics screen" width="23%" />
 
 </div>
--->
 
 <div align="center">
   <h2>Features</h2>
