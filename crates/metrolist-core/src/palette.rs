@@ -223,6 +223,16 @@ fn apply_pure_black(scheme: &mut MaterialScheme) {
     scheme.surface_container_highest = 0xff1e_1e1e;
 }
 
+fn apply_dark_slate(scheme: &mut MaterialScheme) {
+    scheme.background = 0xff0f_141b;
+    scheme.surface = 0xff0f_141b;
+    scheme.surface_container_lowest = 0xff0a_0e14;
+    scheme.surface_container_low = 0xff14_1a23;
+    scheme.surface_container = 0xff19_202b;
+    scheme.surface_container_high = 0xff20_2836;
+    scheme.surface_container_highest = 0xff28_3243;
+}
+
 pub fn resolve_active_palette(
     settings: &SettingsStore,
     dynamic_cover_seed: Option<u32>,
@@ -238,6 +248,7 @@ pub fn resolve_active_palette(
     };
     let pure_black = mode == ThemeMode::PURE_BLACK
         || (mode == ThemeMode::AUTO && dark && settings.auto_pure_black());
+    let preset = settings.get_string(metrolist_settings::keys::THEME_PRESET, "");
 
     if settings.matugen_theme()
         && let Some(mat) = matugen_palette
@@ -262,5 +273,10 @@ pub fn resolve_active_palette(
     })
     .unwrap_or(DEFAULT_SEED_ARGB);
 
-    generate_material_scheme(seed, dark, pure_black, settings.theme_palette_style())
+    let mut scheme =
+        generate_material_scheme(seed, dark, pure_black, settings.theme_palette_style());
+    if dark && !pure_black && preset == "dark_slate" {
+        apply_dark_slate(&mut scheme);
+    }
+    scheme
 }

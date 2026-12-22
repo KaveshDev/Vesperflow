@@ -625,6 +625,7 @@ impl SongItem {
 
     pub fn is_podcast(&self) -> bool {
         self.music_video_type.as_deref() == Some(MUSIC_VIDEO_TYPE_PODCAST_EPISODE)
+            || self.podcast_id.is_some()
     }
 }
 
@@ -794,6 +795,8 @@ pub struct BrowseItem {
     pub params: Option<String>,
     #[serde(default)]
     pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub stripe_color: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

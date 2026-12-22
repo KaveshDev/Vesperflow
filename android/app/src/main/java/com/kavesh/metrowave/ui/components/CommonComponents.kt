@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -74,25 +75,40 @@ fun formatDurationMs(ms: Long): String {
     return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
 
+private val GOOGLE_THUMB_SIZE_REGEX = Regex("=(?:w\\d+-h\\d+|s\\d+)[^?]*$")
+
+fun upgradeThumbnailUrl(url: String?, targetPx: Int = 544): String? {
+    if (url.isNullOrBlank()) return url
+    if (url.contains("googleusercontent.com") || url.contains("ggpht.com")) {
+        if (GOOGLE_THUMB_SIZE_REGEX.containsMatchIn(url)) {
+            return GOOGLE_THUMB_SIZE_REGEX.replace(url, "=w$targetPx-h$targetPx-l90-rj")
+        }
+    }
+    return url
+}
+
 @Composable
 fun ArtworkThumb(
     url: String?,
     contentDescription: String?,
     modifier: Modifier = Modifier,
     circular: Boolean = false,
+    targetPx: Int = 544,
 ) {
     val shape = if (circular) CircleShape else RoundedCornerShape(10.dp)
+    val resolvedUrl = remember(url, targetPx) { upgradeThumbnailUrl(url, targetPx) }
     Box(
         modifier = modifier
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         contentAlignment = Alignment.Center,
     ) {
-        if (!url.isNullOrBlank()) {
+        if (!resolvedUrl.isNullOrBlank()) {
             AsyncImage(
-                model = url,
+                model = resolvedUrl,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier.matchParentSize(),
             )
         } else {
@@ -139,10 +155,10 @@ fun MediaCarouselSection(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(
+            itemsIndexed(
                 items = items,
-                key = { "${it.itemId}_${it.itemTitle}" },
-            ) { item ->
+                key = { idx, it -> "${idx}_${it.itemId}_${it.itemTitle}" },
+            ) { _, item ->
                 val isArtist = item is YTItem.Artist
                 val interactionSource = remember { MutableInteractionSource() }
                 val pressed by interactionSource.collectIsPressedAsState()

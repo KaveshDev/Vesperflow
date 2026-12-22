@@ -47,8 +47,15 @@ pub fn view_history<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<
             );
         }
         for item in state.history_rows.iter().take(end_idx).skip(start_idx) {
-            let thumb = item
+            let fallback_url = (!item.song_id.is_empty() && !item.song_id.starts_with("local_"))
+                .then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", item.song_id));
+            let thumb_url = item
                 .thumbnail_url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+                .or(fallback_url);
+            let thumb = thumb_url
                 .as_deref()
                 .and_then(|u| state.cover_handles.get(u).cloned());
             let song_item = SongItem {
@@ -56,7 +63,7 @@ pub fn view_history<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<
                 title: item.title.clone(),
                 custom_title: None,
                 custom_artist: None,
-                thumbnail: item.thumbnail_url.clone(),
+                thumbnail: thumb_url,
                 artists: vec![ArtistTiny {
                     id: None,
                     name: item.artists.clone(),

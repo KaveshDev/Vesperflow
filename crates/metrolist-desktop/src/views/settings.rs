@@ -29,9 +29,9 @@ use metrolist_win::webview::WebLoginTarget;
 use crate::icons::{Icon, render_icon};
 use crate::state::{DesktopAppState, Message, ModalOverlay, SettingsPageId};
 use crate::theme::{
-    MetroColors, danger_btn, dialog_card_style, filled_btn, ghost_btn, nav_item_btn, outlined_btn,
-    outlined_card_style, search_input_style, surface_container_style, thin_scrollable_style,
-    tonal_btn,
+    MetroColors, danger_btn, dialog_card_style, filled_btn, ghost_btn, metro_toggler_style,
+    nav_item_btn, outlined_btn, outlined_card_style, search_input_style, surface_container_style,
+    thin_scrollable_style, tonal_btn,
 };
 use crate::widgets::{cover_art_widget, format_bytes};
 
@@ -154,8 +154,8 @@ pub fn view_settings_overlay<'a>(
 
     let mc = c.clone();
     let card = container(row![left_rail, right_pane].spacing(6).padding(8))
-        .width(Length::Fixed(940.0))
-        .height(Length::Fixed(640.0))
+        .width(Length::Fixed(900.0))
+        .height(Length::Fixed(580.0))
         .style(move |_| dialog_card_style(&mc));
 
     mouse_area(card).on_press(Message::Noop).into()
@@ -194,7 +194,9 @@ fn bool_row<'a>(
         ]
         .spacing(2)
         .width(Length::Fill),
-        toggler(value).on_toggle(move |_| msg.clone()),
+        toggler(value)
+            .style(metro_toggler_style(c.clone()))
+            .on_toggle(move |_| msg.clone()),
     ]
     .spacing(12)
     .align_y(Alignment::Center)
@@ -493,6 +495,7 @@ fn view_appearance_navigation<'a>(
                             (idx + 1 < nav_len).then_some(Message::MoveSidebarNavItem(idx, 1))
                         ),
                     toggler(item.visible)
+                        .style(metro_toggler_style(c.clone()))
                         .on_toggle(move |_| Message::ToggleSidebarNavItem(id.clone())),
                 ]
                 .spacing(8)
@@ -987,10 +990,10 @@ fn view_content<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, 
                 ),
                 bool_row(
                     c,
-                    "Hide Podcasts",
-                    "Exclude podcast shows and episodes from feeds",
-                    s.get_bool("hidePodcasts", false),
-                    Message::SetBoolSetting("hidePodcasts", !s.get_bool("hidePodcasts", false)),
+                    "Hide Podcasts, News & Non-Music",
+                    "Exclude podcasts, episodes, news, debates, and non-music shows from Home & Explore",
+                    s.get_bool("hidePodcasts", true),
+                    Message::SetBoolSetting("hidePodcasts", !s.get_bool("hidePodcasts", true)),
                 ),
                 bool_row(
                     c,
@@ -999,6 +1002,22 @@ fn view_content<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, 
                     s.get_bool(HIDE_SHORT_SONGS, false),
                     Message::SetBoolSetting(HIDE_SHORT_SONGS, !s.get_bool(HIDE_SHORT_SONGS, false)),
                 ),
+                row![
+                    column![
+                        text("Personalization Wizard").size(14).color(c.on_surface),
+                        text("Choose your region, favorite vibes, and seed artists")
+                            .size(12)
+                            .color(c.on_surface_variant),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("Redo Personalization").size(12))
+                        .padding([8, 16])
+                        .style(tonal_btn(c.clone(), true, 10.0))
+                        .on_press(Message::OpenOnboarding),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
                 row![
                     text("Minimum Audio Length")
                         .size(12)
@@ -1080,9 +1099,11 @@ fn view_content_home<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element
                 container(
                     row![
                         text(key).size(13).color(c.on_surface).width(Length::Fill),
-                        toggler(visible).on_toggle(move |_| {
-                            Message::ToggleHomeSectionVisibility(k_clone.clone(), !visible)
-                        }),
+                        toggler(visible)
+                            .style(metro_toggler_style(c.clone()))
+                            .on_toggle(move |_| {
+                                Message::ToggleHomeSectionVisibility(k_clone.clone(), !visible)
+                            }),
                     ]
                     .align_y(Alignment::Center)
                     .padding([6, 10]),

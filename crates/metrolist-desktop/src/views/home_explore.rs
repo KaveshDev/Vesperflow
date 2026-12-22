@@ -585,28 +585,59 @@ pub fn view_search<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
             .style(thin_scrollable_style(c.clone())),
     );
 
-    if !state.search_history.is_empty() && state.search_query.trim().is_empty() {
-        let mut hist_row = Row::new().spacing(8).align_y(Alignment::Center);
-        hist_row = hist_row.push(text("Recent:").size(12).color(c.on_surface_variant));
-        for q in state.search_history.iter().take(10) {
-            hist_row = hist_row.push(
-                button(text(q).size(12))
-                    .padding([5, 10])
-                    .style(tonal_btn(c.clone(), false, 14.0))
-                    .on_press(Message::Navigate(NavDestination::Search(q.clone()))),
+    if state.search_query.trim().is_empty() {
+        if !state.onboarding_seeds.is_empty() || !state.onboarding_genres.is_empty() {
+            let mut pref_row = Row::new().spacing(8).align_y(Alignment::Center);
+            pref_row = pref_row.push(text("For You:").size(12).color(c.on_surface_variant));
+            for seed in state.onboarding_seeds.iter().take(6) {
+                pref_row = pref_row.push(
+                    button(text(&seed.title).size(12))
+                        .padding([5, 10])
+                        .style(tonal_btn(c.clone(), false, 14.0))
+                        .on_press(Message::Navigate(NavDestination::Search(
+                            seed.title.clone(),
+                        ))),
+                );
+            }
+            for genre in state.onboarding_genres.iter().take(6) {
+                pref_row = pref_row.push(
+                    button(text(genre).size(12))
+                        .padding([5, 10])
+                        .style(tonal_btn(c.clone(), false, 14.0))
+                        .on_press(Message::Navigate(NavDestination::Search(format!(
+                            "{genre} music"
+                        )))),
+                );
+            }
+            col = col.push(
+                scrollable(pref_row)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .style(thin_scrollable_style(c.clone())),
             );
         }
-        hist_row = hist_row.push(
-            button(text("Clear").size(12))
-                .padding([5, 10])
-                .style(ghost_btn(c.clone(), 10.0))
-                .on_press(Message::ClearSearchHistory),
-        );
-        col = col.push(
-            scrollable(hist_row)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
-                .style(thin_scrollable_style(c.clone())),
-        );
+        if !state.search_history.is_empty() {
+            let mut hist_row = Row::new().spacing(8).align_y(Alignment::Center);
+            hist_row = hist_row.push(text("Recent:").size(12).color(c.on_surface_variant));
+            for q in state.search_history.iter().take(10) {
+                hist_row = hist_row.push(
+                    button(text(q).size(12))
+                        .padding([5, 10])
+                        .style(tonal_btn(c.clone(), false, 14.0))
+                        .on_press(Message::Navigate(NavDestination::Search(q.clone()))),
+                );
+            }
+            hist_row = hist_row.push(
+                button(text("Clear").size(12))
+                    .padding([5, 10])
+                    .style(ghost_btn(c.clone(), 10.0))
+                    .on_press(Message::ClearSearchHistory),
+            );
+            col = col.push(
+                scrollable(hist_row)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .style(thin_scrollable_style(c.clone())),
+            );
+        }
     }
 
     let mut enable_virtual_scroll = false;
@@ -997,7 +1028,13 @@ fn view_search_items_list_windowed<'a>(
                 let s_next = s_clone.clone();
                 let s_end = s_clone.clone();
                 let s_dl = s_clone.clone();
-                let s_pl = s_clone;
+                let s_pl = s_clone.clone();
+                let (play_songs, play_idx) =
+                    if matches!(state.destination, NavDestination::Search(_)) {
+                        (vec![s_clone], 0)
+                    } else {
+                        (list_clone, idx)
+                    };
                 let row_content = row![
                     cover_art_widget(thumb, 46.0, 8.0, &s.title, c),
                     Space::new().width(Length::Fixed(12.0)),
@@ -1031,8 +1068,8 @@ fn view_search_items_list_windowed<'a>(
                         .padding([6, 10])
                         .style(list_row_btn(c.clone(), is_current, 10.0))
                         .on_press(Message::PlaySongList {
-                            songs: list_clone,
-                            start_index: idx,
+                            songs: play_songs,
+                            start_index: play_idx,
                             source_title: Some(heading_str),
                             playlist_id: None,
                         }),

@@ -3,6 +3,7 @@ package com.kavesh.metrowave.viewmodel
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.ComponentName
+import android.content.Intent
 import android.content.res.Configuration
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -49,6 +50,7 @@ import com.kavesh.metrowave.model.YTItem
 import com.kavesh.metrowave.playback.MetrowavePlaybackService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -72,6 +74,7 @@ sealed interface NavDest {
     data object Statistics : NavDest
     data object Downloads : NavDest
     data object ListenTogether : NavDest
+    data object Recognition : NavDest
     data object Settings : NavDest
     data class Search(val query: String = "") : NavDest
     data class Album(val id: String, val title: String) : NavDest
@@ -152,6 +155,9 @@ data class MetrowaveUiState(
     val downloadingIds: Set<String> = emptySet(),
     val likedIds: Set<String> = emptySet(),
     val libraryIds: Set<String> = emptySet(),
+    val showOnboarding: Boolean = false,
+    val onboardingSearchResults: List<YTItem> = emptyList(),
+    val onboardingSearching: Boolean = false,
 )
 
 class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
@@ -165,10 +171,43 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
     private var foregroundActive = true
     private var sponsorSegments: List<Pair<Long, Long>> = emptyList()
     private var lastPlayedRecordedId: String? = null
+    private var lastArtSeed: Long = 0L
+    private var loadingContinuation: Boolean = false
+    private var streamResolveJob: Job? = null
+    private var nextPreloadJob: Job? = null
+    private var lyricsFetchJob: Job? = null
+    private var lyricsFetchSongId: String? = null
+
+    fun sanitizeBannerMessage(raw: String?): String {
+        if (raw.isNullOrBlank()) return "Something went wrong"
+        val cleaned = raw.replace(Regex("""(https?://[^\s)"'>\]]+?)\?[^\s)"'>\]]{40,}"""), "$1?[redacted]")
+            .replace(Regex("""https?://\S{100,}"""), "[stream URL]")
+            .trim()
+        return if (cleaned.length > 160) cleaned.take(157) + "..." else cleaned
+    }
+
+    fun readPlaybackPositionMs(): Long {
+        val player = MetrowavePlaybackService.instance?.getExoPlayer() ?: mediaController
+        return player?.currentPosition?.coerceAtLeast(0L) ?: _ui.value.positionMs
+    }
 
     init {
         MetrowavePlaybackService.onTrackCompletedCallback = {
             viewModelScope.launch { onTrackEnded() }
+        }
+        MetrowavePlaybackService.onMediaItemTransitionCallback = { newMediaId ->
+            if (!newMediaId.isNullOrBlank()) {
+                viewModelScope.launch { onExoAutoTransitioned(newMediaId) }
+            }
+        }
+        MetrowavePlaybackService.onPlaybackErrorCallback = { msg ->
+            viewModelScope.launch {
+                val clean = sanitizeBannerMessage(msg)
+                _ui.update { it.copy(isBuffering = false, statusBanner = "Stream error: $clean") }
+                if (_ui.value.queue.canNext) {
+                    skipNext()
+                }
+            }
         }
         bootstrap()
     }
@@ -219,7 +258,7 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             initRes.onSuccess { payload ->
-                applySystemThemeHints(payload.scheme.sourceColor)
+                applySystemThemeHints(0L)
                 _ui.update {
                     it.copy(
                         initialized = true,
@@ -227,6 +266,7 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
                         settings = payload.settings,
                         queue = payload.queue,
                         account = payload.account,
+                        showOnboarding = !payload.settings.onboardingCompleted,
                     )
                 }
                 applyEqSettingsToService(payload.settings)
@@ -339,9 +379,7 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
         when (item) {
             is YTItem.Song -> {
                 val song = item.toSongItem()
-                val queueSongs = if (sectionSongs.any { it.id == song.id }) sectionSongs else listOf(song)
-                val idx = queueSongs.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
-                playSongList(queueSongs, idx, null)
+                playSongWithRadio(song, "Radio")
             }
             is YTItem.Album -> navigate(NavDest.Album(item.id, item.title))
             is YTItem.Artist -> navigate(NavDest.Artist(item.id, item.title))
@@ -361,9 +399,58 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun playSongWithRadio(song: SongItem, sourceTitle: String? = "Radio") {
+        viewModelScope.launch {
+            val payload = MetroJson.encodeToString(
+                buildJsonObject {
+                    put("action", "playList")
+                    put("songs", MetroJson.encodeToJsonElement(kotlinx.serialization.builtins.ListSerializer(SongItem.serializer()), listOf(song)))
+                    put("startIndex", 0)
+                    sourceTitle?.let { put("sourceTitle", it) }
+                },
+            )
+            mutateQueueAndStartCurrent(payload, autoplay = true)
+            launch(Dispatchers.IO) {
+                val raw = NativeEngine.nativeStartRadio(MetroJson.encodeToString(song))
+                NativeEngine.unwrap<QueueSnapshotDto>(raw).onSuccess { q ->
+                    _ui.update { it.copy(queue = q) }
+                    val nextSong = q.entries.getOrNull(q.currentIndex + 1)?.song
+                    if (nextSong != null) {
+                        NativeEngine.nativePreloadNext(MetroJson.encodeToString(nextSong))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun maybeLoadRadioContinuation(q: QueueSnapshotDto) {
+        if (!q.hasContinuation || loadingContinuation) return
+        if (q.currentIndex < 0 || q.entries.size - q.currentIndex > 3) return
+        loadingContinuation = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val raw = NativeEngine.nativeLoadRadioContinuation()
+                NativeEngine.unwrap<QueueSnapshotDto>(raw).onSuccess { updated ->
+                    _ui.update { it.copy(queue = updated) }
+                }
+            } finally {
+                loadingContinuation = false
+            }
+        }
+    }
+
     fun loadHome(continuation: String? = null, params: String? = null, chipTitle: String? = null) {
         viewModelScope.launch {
-            _ui.update { it.copy(homeLoading = true, homeError = null, selectedHomeChip = chipTitle ?: it.selectedHomeChip) }
+            val normalizedChip = chipTitle?.takeIf { it.isNotBlank() }
+            _ui.update { cur ->
+                val nextChip = when {
+                    continuation != null -> cur.selectedHomeChip
+                    params == null && chipTitle == null -> null
+                    chipTitle == "" -> null
+                    else -> normalizedChip
+                }
+                cur.copy(homeLoading = true, homeError = null, selectedHomeChip = nextChip)
+            }
             val res = withContext(Dispatchers.IO) {
                 NativeEngine.unwrap<HomePageData>(NativeEngine.nativeLoadHome(continuation, params))
             }
@@ -456,7 +543,13 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadBrowse(id: String, params: String? = null, continuation: String? = null) {
         viewModelScope.launch {
-            _ui.update { it.copy(detailLoading = true, detailError = null) }
+            _ui.update {
+                it.copy(
+                    detailLoading = true,
+                    detailError = null,
+                    browsePage = if (continuation == null) null else it.browsePage,
+                )
+            }
             val res = withContext(Dispatchers.IO) {
                 NativeEngine.unwrap<BrowsePageData>(NativeEngine.nativeBrowse(id, params, continuation))
             }
@@ -498,7 +591,13 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
                     NativeEngine.unwrap<SearchSummaryPage>(NativeEngine.nativeSearchSummary(clean))
                 }
                 res.onSuccess { s ->
-                    _ui.update { it.copy(searchSummary = s, searchFiltered = null, searchLoading = false) }
+                    val ranked = s.copy(
+                        summaries = s.summaries.map { grp ->
+                            if (grp.isTopResult || grp.items.size <= 1) grp
+                            else grp.copy(items = rankItemsByPreferences(grp.items))
+                        },
+                    )
+                    _ui.update { it.copy(searchSummary = ranked, searchFiltered = null, searchLoading = false) }
                 }.onFailure { e ->
                     _ui.update { it.copy(searchLoading = false, detailError = e.message) }
                 }
@@ -507,12 +606,39 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
                     NativeEngine.unwrap<BrowsePageData>(NativeEngine.nativeSearchFiltered(clean, flt, null))
                 }
                 res.onSuccess { p ->
-                    _ui.update { it.copy(searchFiltered = p, searchLoading = false) }
+                    val ranked = p.copy(
+                        sections = p.sections.map { sec ->
+                            sec.copy(items = rankItemsByPreferences(sec.items))
+                        },
+                    )
+                    _ui.update { it.copy(searchFiltered = ranked, searchLoading = false) }
                 }.onFailure { e ->
                     _ui.update { it.copy(searchLoading = false, detailError = e.message) }
                 }
             }
         }
+    }
+
+    private fun rankItemsByPreferences(items: List<YTItem>): List<YTItem> {
+        val prefs = _ui.value.settings
+        val genres = prefs.preferredGenres.split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val seedTerms = runCatching {
+            val arr = MetroJson.parseToJsonElement(prefs.favoriteSeedsJson)
+            if (arr is kotlinx.serialization.json.JsonArray) {
+                arr.mapNotNull { el ->
+                    (el as? kotlinx.serialization.json.JsonObject)?.get("title")?.toString()?.trim('"')?.lowercase()
+                }
+            } else emptyList()
+        }.getOrDefault(emptyList())
+        if (genres.isEmpty() && seedTerms.isEmpty()) return items
+
+        return items.withIndex().sortedByDescending { (idx, item) ->
+            val hay = "${item.itemTitle} ${item.itemSubtitle}".lowercase()
+            var score = (items.size - idx) // preserve YouTube's base relevance
+            if (genres.any { hay.contains(it) }) score += 4
+            if (seedTerms.any { it.length >= 3 && hay.contains(it) }) score += 6
+            score
+        }.map { it.value }
     }
 
     fun setSearchFilter(filter: String?) {
@@ -614,6 +740,67 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun onExoAutoTransitioned(mediaId: String) {
+        val q = _ui.value.queue
+        val cur = q.entries.getOrNull(q.currentIndex)?.song
+        if (cur?.id == mediaId) return
+        val targetIdx = q.entries.indexOfFirst { it.song.id == mediaId }
+        if (targetIdx < 0) return
+        val res = withContext(Dispatchers.IO) {
+            NativeEngine.unwrap<QueueSnapshotDto>(
+                NativeEngine.nativeQueueAction("""{"action":"jumpTo","index":$targetIdx}"""),
+            )
+        }
+        val updated = res.getOrNull() ?: return
+        val song = updated.entries.getOrNull(updated.currentIndex)?.song ?: return
+        lastPlayedRecordedId = null
+        sponsorSegments = emptyList()
+        _ui.update {
+            it.copy(
+                queue = updated,
+                positionMs = 0L,
+                isBuffering = false,
+                isPlaying = true,
+                durationMs = (song.duration ?: 0L) * 1000L,
+                lyrics = null,
+                lyricsLoading = false,
+                lyricsTranslated = false,
+            )
+        }
+        fetchLyricsForCurrent(false)
+        maybeLoadRadioContinuation(updated)
+        scheduleNextTrackPreload(updated)
+        if (_ui.value.settings.dynamicTheme && song.thumbnail != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                NativeEngine.unwrap<SchemeDto>(NativeEngine.nativeGetPalette(song.thumbnail))
+                    .onSuccess { s ->
+                        if (currentSong()?.id == song.id) {
+                            lastArtSeed = s.sourceColor
+                            _ui.update { it.copy(scheme = s) }
+                        }
+                    }
+            }
+        }
+    }
+
+    private fun scheduleNextTrackPreload(q: QueueSnapshotDto) {
+        val nextSong = q.entries.getOrNull(q.currentIndex + 1)?.song ?: return
+        nextPreloadJob?.cancel()
+        nextPreloadJob = viewModelScope.launch {
+            val nextJson = MetroJson.encodeToString(nextSong)
+            val nextRes = withContext(Dispatchers.IO) {
+                NativeEngine.unwrap<StreamSourceDto>(NativeEngine.nativeResolveStream(nextJson, false))
+            }
+            nextRes.onSuccess { nextSrc ->
+                // Guard: only enqueue if queue is still on the song right before nextSong.
+                val curQ = _ui.value.queue
+                if (curQ.entries.getOrNull(curQ.currentIndex + 1)?.song?.id == nextSong.id) {
+                    MetrowavePlaybackService.instance?.queueNextResolvedSource(nextSong, nextSrc)
+                }
+            }
+        }
+    }
+
     private suspend fun onTrackEnded() {
         val timer = _ui.value.sleepTimer
         if (timer.active && timer.stopOnSongEnd) {
@@ -621,8 +808,15 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(sleepTimer = SleepTimerDto()) }
             return
         }
-        if (_ui.value.queue.canNext) {
+        val q = _ui.value.queue
+        if (q.canNext) {
             skipNext()
+        } else if (q.hasContinuation) {
+            maybeLoadRadioContinuation(q)
+            delay(800)
+            if (_ui.value.queue.canNext) {
+                skipNext()
+            }
         }
     }
 
@@ -659,24 +853,49 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _ui.update { it.copy(queue = q, positionMs = 0L) }
+        maybeLoadRadioContinuation(q)
         val song = q.entries.getOrNull(q.currentIndex)?.song ?: return
         startSong(song, autoplay)
+    }
+
+    private suspend fun ensurePlaybackService(): MetrowavePlaybackService? {
+        MetrowavePlaybackService.instance?.let { return it }
+        val app = getApplication<Application>()
+        runCatching { app.startService(Intent(app, MetrowavePlaybackService::class.java)) }
+        repeat(30) {
+            MetrowavePlaybackService.instance?.let { return it }
+            delay(50)
+        }
+        return MetrowavePlaybackService.instance
     }
 
     private fun startSong(song: SongItem, autoplay: Boolean) {
         lastPlayedRecordedId = null
         sponsorSegments = emptyList()
-        _ui.update { it.copy(isBuffering = true, lyrics = null, lyricsTranslated = false) }
-        viewModelScope.launch {
+        lyricsFetchJob?.cancel()
+        lyricsFetchSongId = song.id
+        streamResolveJob?.cancel()
+        _ui.update { it.copy(isBuffering = true, lyrics = null, lyricsLoading = false, lyricsTranslated = false) }
+        // Pre-fetch lyrics immediately in parallel with stream resolution.
+        fetchLyricsForCurrent(false)
+        streamResolveJob = viewModelScope.launch {
             val songJson = MetroJson.encodeToString(song)
             val streamRes = withContext(Dispatchers.IO) {
                 NativeEngine.unwrap<StreamSourceDto>(NativeEngine.nativeResolveStream(songJson, false))
             }
+            if (currentSong()?.id != song.id) {
+                return@launch
+            }
             streamRes.onSuccess { src ->
-                MetrowavePlaybackService.instance?.playResolvedSource(song, src, autoplay)
-                    ?: run {
-                        _ui.update { it.copy(statusBanner = "Playback service starting; retrying...") }
-                    }
+                val svc = ensurePlaybackService()
+                if (currentSong()?.id != song.id) {
+                    return@onSuccess
+                }
+                if (svc != null) {
+                    svc.playResolvedSource(song, src, autoplay)
+                } else {
+                    _ui.update { it.copy(statusBanner = "Playback service unavailable") }
+                }
                 _ui.update {
                     it.copy(
                         isBuffering = false,
@@ -684,27 +903,42 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
                         durationMs = src.durationMsHint ?: ((song.duration ?: 0L) * 1000L),
                     )
                 }
+                val nextQ = _ui.value.queue
+                scheduleNextTrackPreload(nextQ)
                 if (_ui.value.settings.dynamicTheme && song.thumbnail != null) {
                     launch(Dispatchers.IO) {
                         NativeEngine.unwrap<SchemeDto>(NativeEngine.nativeGetPalette(song.thumbnail))
-                            .onSuccess { s -> _ui.update { it.copy(scheme = s) } }
+                            .onSuccess { s ->
+                                if (currentSong()?.id == song.id) {
+                                    lastArtSeed = s.sourceColor
+                                    _ui.update { it.copy(scheme = s) }
+                                }
+                            }
                     }
+                } else {
+                    lastArtSeed = 0L
                 }
                 if (_ui.value.settings.sponsorBlockEnabled) {
                     launch(Dispatchers.IO) {
                         val raw = NativeEngine.nativeGetSponsorBlock(songJson)
                         NativeEngine.unwrap<List<List<Long>>>(raw).onSuccess { pairs ->
-                            sponsorSegments = pairs.mapNotNull { p ->
-                                if (p.size >= 2) p[0] to p[1] else null
+                            if (currentSong()?.id == song.id) {
+                                sponsorSegments = pairs.mapNotNull { p ->
+                                    if (p.size >= 2) p[0] to p[1] else null
+                                }
                             }
                         }
                     }
                 }
-                if (_ui.value.playerSheetOpen && _ui.value.playerTabIndex == 1) {
-                    fetchLyricsForCurrent(false)
-                }
             }.onFailure { err ->
-                _ui.update { it.copy(isBuffering = false, statusBanner = "Playback error: ${err.message}") }
+                if (currentSong()?.id == song.id) {
+                    _ui.update {
+                        it.copy(
+                            isBuffering = false,
+                            statusBanner = "Playback error: ${sanitizeBannerMessage(err.message)}",
+                        )
+                    }
+                }
             }
         }
     }
@@ -755,13 +989,19 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
 
     fun fetchLyricsForCurrent(forceRefresh: Boolean) {
         val song = currentSong() ?: return
-        viewModelScope.launch {
+        val targetSongId = song.id
+        lyricsFetchJob?.cancel()
+        lyricsFetchSongId = targetSongId
+        lyricsFetchJob = viewModelScope.launch {
             _ui.update { it.copy(lyricsLoading = true) }
             val songJson = MetroJson.encodeToString(song)
             val res = withContext(Dispatchers.IO) {
                 NativeEngine.unwrapNullable<LyricsPayloadDto>(
                     NativeEngine.nativeFetchLyrics(songJson, forceRefresh),
                 )
+            }
+            if (currentSong()?.id != targetSongId || lyricsFetchSongId != targetSongId) {
+                return@launch
             }
             res.onSuccess { lyr ->
                 _ui.update { it.copy(lyrics = lyr, lyricsLoading = false, lyricsTranslated = false) }
@@ -833,7 +1073,8 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun downloadSong(song: SongItem) {
-        _ui.update { it.copy(downloadingIds = it.downloadingIds + song.id) }
+        if (_ui.value.downloadingIds.contains(song.id)) return
+        _ui.update { it.copy(downloadingIds = it.downloadingIds + song.id, statusBanner = "Downloading \"${song.displayTitle()}\"...") }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 NativeEngine.unwrap<kotlinx.serialization.json.JsonObject>(
@@ -845,8 +1086,60 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(statusBanner = "Downloaded \"${song.displayTitle()}\"") }
                 refreshLibrary()
             }.onFailure { err ->
-                _ui.update { it.copy(statusBanner = "Download failed: ${err.message}") }
+                _ui.update { it.copy(statusBanner = "Download failed: ${sanitizeBannerMessage(err.message)}") }
             }
+        }
+    }
+
+    fun exportDownloadedSong(song: SongItem) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                val resolved = NativeEngine.unwrap<StreamSourceDto>(
+                    NativeEngine.nativeResolveStream(MetroJson.encodeToString(song), false),
+                ).getOrNull() ?: return@withContext "Could not locate downloaded file"
+                if (!resolved.isLocalFile) {
+                    return@withContext "Download the song first before exporting"
+                }
+                val srcFile = java.io.File(resolved.uri.removePrefix("file://"))
+                if (!srcFile.exists()) return@withContext "Downloaded file missing on disk"
+                val ext = srcFile.extension.ifBlank { "m4a" }
+                val safeName = song.displayTitle().replace(Regex("""[\\/:*?"<>|]"""), "_").take(80)
+                val fileName = "$safeName.$ext"
+                val mime = if (ext.equals("webm", true) || ext.equals("opus", true)) "audio/webm" else "audio/mp4"
+                val app = getApplication<Application>()
+                runCatching {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        val values = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                            put(android.provider.MediaStore.Audio.Media.MIME_TYPE, mime)
+                            put(android.provider.MediaStore.Audio.Media.ARTIST, song.displayArtists())
+                            put(android.provider.MediaStore.Audio.Media.TITLE, song.displayTitle())
+                            put(android.provider.MediaStore.Audio.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_MUSIC + "/Metrowave")
+                            put(android.provider.MediaStore.Audio.Media.IS_PENDING, 1)
+                        }
+                        val resolver = app.contentResolver
+                        val uri = resolver.insert(android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                            ?: return@runCatching "Failed to create file in Music/"
+                        resolver.openOutputStream(uri)?.use { out ->
+                            srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                        values.clear()
+                        values.put(android.provider.MediaStore.Audio.Media.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        "Exported to Music/Metrowave/$fileName"
+                    } else {
+                        val dir = java.io.File(
+                            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
+                            "Metrowave",
+                        )
+                        dir.mkdirs()
+                        val dst = java.io.File(dir, fileName)
+                        srcFile.copyTo(dst, overwrite = true)
+                        "Exported to Music/Metrowave/$fileName"
+                    }
+                }.getOrElse { "Export failed: ${sanitizeBannerMessage(it.message)}" }
+            }
+            _ui.update { it.copy(statusBanner = msg) }
         }
     }
 
@@ -950,9 +1243,189 @@ class MetrowaveViewModel(app: Application) : AndroidViewModel(app) {
             res.onSuccess { s ->
                 _ui.update { it.copy(settings = s) }
                 applyEqSettingsToService(s)
-                if (key in listOf("themeMode", "themePaletteStyle", "autoPureBlack", "dynamicTheme")) {
-                    applySystemThemeHints()
+                if (key in listOf(
+                        "themeMode",
+                        "themePaletteStyle",
+                        "autoPureBlack",
+                        "dynamicTheme",
+                        "materialYouEnabled",
+                        "selectedThemeColor",
+                        "themePreset",
+                    )
+                ) {
+                    val artSeed = if (s.dynamicTheme) lastArtSeed else 0L
+                    applySystemThemeHints(artSeed)
                 }
+                if (key == "contentCountry") {
+                    _ui.update { it.copy(explorePage = null, chartsPage = null) }
+                    loadHome()
+                } else if (key == "hidePodcasts") {
+                    if (s.hidePodcasts && (_ui.value.searchFilter == "podcasts" || _ui.value.searchFilter == "episodes")) {
+                        _ui.update { it.copy(searchFilter = null) }
+                    }
+                    _ui.update { it.copy(chartsPage = null, searchSummary = null, searchFiltered = null) }
+                    loadHome()
+                    if (_ui.value.explorePage != null || _ui.value.dest == NavDest.Explore) {
+                        loadExplore()
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectThemePreset(preset: String) {
+        viewModelScope.launch {
+            val updates = when (preset) {
+                "amoled" -> listOf(
+                    Triple("themePreset", "string", "amoled"),
+                    Triple("themeMode", "i32", "3"),
+                    Triple("autoPureBlack", "bool", "true"),
+                )
+                "dark_slate" -> listOf(
+                    Triple("themePreset", "string", "dark_slate"),
+                    Triple("themeMode", "i32", "1"),
+                    Triple("autoPureBlack", "bool", "false"),
+                )
+                "light" -> listOf(
+                    Triple("themePreset", "string", "light"),
+                    Triple("themeMode", "i32", "0"),
+                    Triple("autoPureBlack", "bool", "false"),
+                )
+                else -> listOf(
+                    Triple("themePreset", "string", "system"),
+                    Triple("themeMode", "i32", "2"),
+                    Triple("autoPureBlack", "bool", "false"),
+                )
+            }
+            var latest: SettingsSnapshotDto? = null
+            withContext(Dispatchers.IO) {
+                for ((k, kd, v) in updates) {
+                    NativeEngine.unwrap<SettingsSnapshotDto>(NativeEngine.nativeUpdateSetting(k, kd, v))
+                        .onSuccess { latest = it }
+                }
+            }
+            latest?.let { s ->
+                _ui.update { it.copy(settings = s) }
+                applySystemThemeHints(if (s.dynamicTheme) lastArtSeed else 0L)
+            }
+        }
+    }
+
+    fun selectAccentColor(argb: Int) {
+        viewModelScope.launch {
+            var latest: SettingsSnapshotDto? = null
+            withContext(Dispatchers.IO) {
+                NativeEngine.nativeUpdateSetting("materialYouEnabled", "bool", (argb == 0).toString())
+                NativeEngine.unwrap<SettingsSnapshotDto>(
+                    NativeEngine.nativeUpdateSetting("selectedThemeColor", "i32", argb.toString()),
+                ).onSuccess { latest = it }
+            }
+            latest?.let { s ->
+                _ui.update { it.copy(settings = s) }
+                applySystemThemeHints(if (s.dynamicTheme) lastArtSeed else 0L)
+            }
+        }
+    }
+
+    fun toggleMaterialYou(enabled: Boolean) {
+        viewModelScope.launch {
+            var latest: SettingsSnapshotDto? = null
+            withContext(Dispatchers.IO) {
+                if (enabled) {
+                    NativeEngine.nativeUpdateSetting("selectedThemeColor", "i32", "0")
+                }
+                NativeEngine.unwrap<SettingsSnapshotDto>(
+                    NativeEngine.nativeUpdateSetting("materialYouEnabled", "bool", enabled.toString()),
+                ).onSuccess { latest = it }
+            }
+            latest?.let { s ->
+                _ui.update { it.copy(settings = s) }
+                applySystemThemeHints(if (s.dynamicTheme) lastArtSeed else 0L)
+            }
+        }
+    }
+
+    fun openOnboarding() {
+        _ui.update { it.copy(showOnboarding = true) }
+    }
+
+    fun skipOnboarding() {
+        val s = _ui.value.settings
+        saveOnboarding(
+            country = s.contentCountry.ifBlank { "US" },
+            genres = s.preferredGenres.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+            seeds = emptyList(),
+            completed = true,
+        )
+    }
+
+    fun searchOnboardingSeeds(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            _ui.update { it.copy(onboardingSearchResults = emptyList(), onboardingSearching = false) }
+            return
+        }
+        _ui.update { it.copy(onboardingSearching = true) }
+        viewModelScope.launch {
+            val (artistsRes, songsRes) = withContext(Dispatchers.IO) {
+                val artistsDef = async {
+                    NativeEngine.unwrap<BrowsePageData>(NativeEngine.nativeSearchFiltered(q, "artists", null))
+                }
+                val songsDef = async {
+                    NativeEngine.unwrap<BrowsePageData>(NativeEngine.nativeSearchFiltered(q, "songs", null))
+                }
+                artistsDef.await() to songsDef.await()
+            }
+            val artists = artistsRes.getOrNull()?.sections?.flatMap { it.items }.orEmpty().take(5)
+            val songs = songsRes.getOrNull()?.sections?.flatMap { it.items }.orEmpty().take(12)
+            val combined = (artists + songs).distinctBy { it.itemId }.take(16)
+            if (artistsRes.isSuccess || songsRes.isSuccess) {
+                _ui.update { it.copy(onboardingSearchResults = combined, onboardingSearching = false) }
+            } else {
+                _ui.update { it.copy(onboardingSearching = false) }
+            }
+        }
+    }
+
+    fun saveOnboarding(
+        country: String,
+        genres: List<String>,
+        seeds: List<YTItem>,
+        completed: Boolean = true,
+    ) {
+        viewModelScope.launch {
+            val genresStr = genres.joinToString(",")
+            val seedsJson = MetroJson.encodeToString(
+                buildJsonObject { }.let {
+                    kotlinx.serialization.json.JsonArray(
+                        seeds.map { item ->
+                            buildJsonObject {
+                                put("id", item.itemId)
+                                put("title", item.itemTitle)
+                                put("subtitle", item.itemSubtitle)
+                                put("kind", if (item is YTItem.Artist) "artist" else "song")
+                                item.itemThumb?.let { put("thumbnail", it) }
+                            }
+                        },
+                    )
+                },
+            )
+            val res = withContext(Dispatchers.IO) {
+                NativeEngine.unwrap<SettingsSnapshotDto>(
+                    NativeEngine.nativeSaveOnboarding(country, genresStr, seedsJson, completed),
+                )
+            }
+            res.onSuccess { s ->
+                _ui.update {
+                    it.copy(
+                        settings = s,
+                        showOnboarding = false,
+                        explorePage = null,
+                        chartsPage = null,
+                        statusBanner = "Preferences saved! Personalizing your feed...",
+                    )
+                }
+                loadHome()
             }
         }
     }

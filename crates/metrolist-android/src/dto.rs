@@ -145,6 +145,7 @@ pub struct QueueSnapshotDto {
     pub can_next: bool,
     pub can_previous: bool,
     pub source_title: Option<String>,
+    pub has_continuation: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -509,6 +510,12 @@ pub struct SettingsSnapshotDto {
     pub theme_palette_style: i32,
     pub pure_black: bool,
     pub dynamic_theme: bool,
+    pub material_you_enabled: bool,
+    pub selected_theme_color: i32,
+    pub theme_preset: String,
+    pub onboarding_completed: bool,
+    pub preferred_genres: String,
+    pub favorite_seeds_json: String,
     pub audio_quality: i32,
     pub audio_normalization: bool,
     pub loudness_level: i32,
@@ -523,6 +530,7 @@ pub struct SettingsSnapshotDto {
     pub prefer_word_synced_lyrics: bool,
     pub sponsor_block_enabled: bool,
     pub hide_recent_searches: bool,
+    pub hide_podcasts: bool,
     pub app_language: String,
     pub content_country: String,
     pub content_language: String,

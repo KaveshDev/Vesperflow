@@ -166,6 +166,15 @@ object NativeEngine {
     external fun nativeRecordPlay(songJson: String, playedMs: Long): String
 
     external fun nativeQueueAction(actionJson: String): String
+    external fun nativeStartRadio(songJson: String): String
+    external fun nativeLoadRadioContinuation(): String
+    external fun nativePreloadNext(songJson: String): String
+    external fun nativeSaveOnboarding(
+        country: String,
+        genres: String,
+        seedsJson: String,
+        completed: Boolean,
+    ): String
     external fun nativeSleepTimer(action: String, minutes: Long): String
     external fun nativeGetPalette(artworkUrl: String?): String
     external fun nativeGetEqCatalog(): String

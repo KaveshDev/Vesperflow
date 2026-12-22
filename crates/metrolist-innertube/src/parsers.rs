@@ -141,7 +141,40 @@ fn extract_last_thumbnail_url(v: &Value) -> Option<String> {
         .last()
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(upgrade_thumbnail_hq)
+}
+
+fn upgrade_thumbnail_hq(url: &str) -> String {
+    static RE_WH: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"=w(\d+)-h(\d+)[^?]*$").unwrap());
+    static RE_S: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"=s(\d+)[^?]*$").unwrap());
+    if url.contains("googleusercontent.com") || url.contains("ggpht.com") {
+        if let Some(caps) = RE_WH.captures(url) {
+            let w: u32 = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let h: u32 = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            if w < 544 || h < 544 {
+                return RE_WH.replace(url, "=w544-h544").into_owned();
+            }
+            return url.to_string();
+        }
+        if let Some(caps) = RE_S.captures(url) {
+            let s: u32 = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            if s != 0 && s < 544 {
+                return RE_S.replace(url, "=w544-h544").into_owned();
+            }
+        }
+    }
+    url.to_string()
 }
 
 pub fn best_channel_thumbnail_url(v: &Value) -> Option<String> {
@@ -394,11 +427,39 @@ fn is_explicit_badges(badges: Option<&Value>) -> bool {
 }
 
 fn has_podcast_episode_marker(item: &Map<String, Value>) -> bool {
+    if item.contains_key("playbackProgress") {
+        return true;
+    }
     let s = serde_json::Value::Object(item.clone());
-    s.pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+    let is_episode_page_type = s
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .or_else(|| s.pointer("/onTap/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType"))
         .and_then(Value::as_str)
-        .is_some_and(|p| p.contains("PODCAST_EPISODE") || p == "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE")
-        || item.contains_key("playbackProgress")
+        .is_some_and(|p| p.contains("PODCAST_EPISODE") || p == "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE");
+    if is_episode_page_type {
+        return true;
+    }
+    s.pointer("/onTap/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .or_else(|| s.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"))
+        .or_else(|| s.pointer("/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"))
+        .or_else(|| s.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"))
+        .or_else(|| s.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" || t.contains("PODCAST"))
+}
+
+fn parse_stripe_color(cat: &Map<String, Value>) -> Option<i64> {
+    let raw = cat.get("solid").and_then(|s| s.get("leftStripeColor"))?;
+    let argb = raw
+        .as_u64()
+        .map(|n| n as u32)
+        .or_else(|| raw.as_i64().map(|n| n as i32 as u32))?;
+    let opaque = if (argb & 0xFF00_0000) == 0 {
+        argb | 0xFF00_0000
+    } else {
+        argb
+    };
+    Some(opaque as i64)
 }
 
 struct ExtractedMetadata {
@@ -551,12 +612,14 @@ pub fn parse_item(val: &Value) -> Option<YTItem> {
             .or_else(|| cat.get("navigationEndpoint"))
             .or_else(|| cat.get("onTap"));
         let (bid, params, _) = endpoint_browse_info(ep);
+        let stripe_color = parse_stripe_color(cat);
         return bid.map(|id| {
             YTItem::Browse(BrowseItem {
                 id,
                 title,
                 params,
                 thumbnail: None,
+                stripe_color,
             })
         });
     }
@@ -661,7 +724,10 @@ fn parse_responsive_item(item: &Map<String, Value>) -> Option<YTItem> {
             .and_then(Value::as_str);
         let music_video_type = extract_music_video_type(item, endpoint, first_col_ep, type_hint);
 
-        if has_podcast_episode_marker(item) {
+        if has_podcast_episode_marker(item)
+            || meta.podcast_id.is_some()
+            || music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")
+        {
             return Some(YTItem::Episode(EpisodeItem {
                 id: vid,
                 title: title.clone(),
@@ -771,6 +837,36 @@ fn parse_two_row_or_multi_row_item(item: &Map<String, Value>) -> Option<YTItem> 
     let explicit = is_explicit_badges(item.get("subtitleBadges").or_else(|| item.get("badges")));
 
     if let Some(vid) = video_id {
+        let music_video_type = extract_music_video_type(item, endpoint, None, None);
+        if has_podcast_episode_marker(item)
+            || meta.podcast_id.is_some()
+            || music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")
+        {
+            let s = Value::Object(item.clone());
+            return Some(YTItem::Episode(EpisodeItem {
+                id: vid,
+                title: title.clone(),
+                thumbnail,
+                author: meta.artists.into_iter().next(),
+                podcast_id: meta.podcast_id,
+                publish_date_text: None,
+                duration: meta.duration,
+                view_count_text: meta.play_count_text,
+                description: None,
+                playlist_set_video_id: set_video_id,
+                subtitle: (!meta.subtitle_text.is_empty()).then_some(meta.subtitle_text),
+                duration_text: None,
+                playback_progress_percent: s
+                    .pointer("/playbackProgress/musicPlaybackProgressRenderer/playbackProgressPercentage")
+                    .and_then(Value::as_i64)
+                    .map(|p| p as i32),
+                playback_position_ms: watch
+                    .and_then(|w| w.get("startTimeSeconds"))
+                    .and_then(Value::as_i64)
+                    .map(|sec| sec * 1000),
+                is_unavailable: check_unavailable(item, &title, meta.duration),
+            }));
+        }
         return Some(YTItem::Song(SongItem {
             id: vid,
             title: title.clone(),
@@ -788,7 +884,7 @@ fn parse_two_row_or_multi_row_item(item: &Map<String, Value>) -> Option<YTItem> 
                 .map(str::to_string),
             library_add_token: None,
             library_remove_token: None,
-            music_video_type: extract_music_video_type(item, endpoint, None, None),
+            music_video_type,
             explicitness: Some(explicit),
             is_unavailable: check_unavailable(item, &title, meta.duration),
             is_uploaded: false,
@@ -926,6 +1022,7 @@ fn make_browse_item(
         title,
         params,
         thumbnail,
+        stripe_color: None,
     })
 }
 
@@ -1869,4 +1966,89 @@ pub fn parse_next_panel_songs(response: &Value) -> (Vec<SongItem>, Option<String
 
 pub fn playlist_preview_is_empty(map: &BTreeMap<String, Vec<YTItem>>) -> bool {
     map.values().all(Vec::is_empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_navigation_button_stripe_color() {
+        let val = json!({
+            "musicNavigationButtonRenderer": {
+                "buttonText": { "runs": [{ "text": "Chill" }] },
+                "solid": { "leftStripeColor": 4291681337_u64 },
+                "clickCommand": {
+                    "browseEndpoint": {
+                        "browseId": "FEmusic_moods_and_genres_category",
+                        "params": "ggMPOg1uX1JOQWZFeDByc2Jm"
+                    }
+                }
+            }
+        });
+        match parse_item(&val) {
+            Some(YTItem::Browse(b)) => {
+                assert_eq!(b.id, "FEmusic_moods_and_genres_category");
+                assert_eq!(b.title, "Chill");
+                assert_eq!(b.stripe_color, Some(4291681337));
+            }
+            other => panic!("unexpected parsed item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_multi_row_podcast_episode_as_episode() {
+        let val = json!({
+            "musicMultiRowListItemRenderer": {
+                "title": { "runs": [{ "text": "Morning News Update" }] },
+                "subtitle": { "runs": [{ "text": "Daily News Pod" }] },
+                "onTap": {
+                    "watchEndpoint": {
+                        "videoId": "ep123",
+                        "watchEndpointMusicSupportedConfigs": {
+                            "watchEndpointMusicConfig": {
+                                "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        match parse_item(&val) {
+            Some(YTItem::Episode(ep)) => {
+                assert_eq!(ep.id, "ep123");
+                assert_eq!(ep.title, "Morning News Update");
+            }
+            other => panic!("expected Episode, got: {other:?}"),
+        }
+
+        let overlay_val = json!({
+            "musicTwoRowItemRenderer": {
+                "title": { "runs": [{ "text": "Evening Briefing" }] },
+                "navigationEndpoint": {
+                    "watchEndpoint": { "videoId": "ep999" }
+                },
+                "thumbnailOverlay": {
+                    "musicItemThumbnailOverlayRenderer": {
+                        "content": {
+                            "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "ep999",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(matches!(parse_item(&overlay_val), Some(YTItem::Episode(ep)) if ep.id == "ep999"));
+    }
 }

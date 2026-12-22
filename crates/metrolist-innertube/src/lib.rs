@@ -18,7 +18,7 @@ pub use client::{
 pub use error::{InnerTubeError, Result, format_reqwest_error};
 pub use extractor::{
     ClientHealthTracker, NoopPoTokenProvider, PoTokenProvider, StreamResolver,
-    select_best_audio_format, select_best_video_format,
+    select_best_audio_format, select_best_video_format, stream_headers_for_client,
 };
 pub use models::*;
 pub use po_token::{

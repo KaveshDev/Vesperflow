@@ -57,15 +57,29 @@ impl SongCacheManager {
     pub fn lookup(&self, song_id: &str) -> Result<Option<CachedAudioEntity>> {
         let found = self.db.with_conn(|conn| get_cached_audio(conn, song_id))?;
         if let Some(entry) = found {
-            if entry.kind == KIND_CACHE && Path::new(&entry.file_path).is_file() {
+            let valid_size = std::fs::metadata(&entry.file_path)
+                .map(|m| m.is_file() && m.len() > 1024)
+                .unwrap_or(false);
+            if entry.kind == KIND_CACHE && valid_size {
                 let _ = self.db.with_conn(|conn| touch_cached_audio(conn, song_id));
                 return Ok(Some(entry));
             }
             if entry.kind == KIND_CACHE {
+                let _ = fs::remove_file(&entry.file_path);
                 let _ = self.db.with_conn(|conn| delete_cached_audio(conn, song_id));
             }
         }
         Ok(None)
+    }
+
+    pub fn evict(&self, song_id: &str) -> Result<()> {
+        if let Some(entry) = self.db.with_conn(|conn| get_cached_audio(conn, song_id))?
+            && entry.kind == KIND_CACHE
+        {
+            let _ = fs::remove_file(&entry.file_path);
+            let _ = self.db.with_conn(|conn| delete_cached_audio(conn, song_id));
+        }
+        Ok(())
     }
 
     pub fn store_bytes(
@@ -204,8 +218,11 @@ impl ImageCacheManager {
         if path.is_file()
             && let Ok(bytes) = fs::read(&path)
         {
-            self.insert_mem(url.to_string(), bytes.clone());
-            return Some(bytes);
+            if !bytes.is_empty() && image::guess_format(&bytes).is_ok() {
+                self.insert_mem(url.to_string(), bytes.clone());
+                return Some(bytes);
+            }
+            let _ = fs::remove_file(&path);
         }
         None
     }
@@ -219,6 +236,9 @@ impl ImageCacheManager {
         }
         if Path::new(url).is_file() {
             let bytes = fs::read(url).ok()?;
+            if bytes.is_empty() || image::guess_format(&bytes).is_err() {
+                return None;
+            }
             self.insert_mem(url.to_string(), bytes.clone());
             return Some(bytes);
         }
@@ -227,7 +247,7 @@ impl ImageCacheManager {
             return None;
         }
         let bytes = resp.bytes().await.ok()?.to_vec();
-        if bytes.is_empty() {
+        if bytes.is_empty() || image::guess_format(&bytes).is_err() {
             return None;
         }
         let path = self.disk_path(url);

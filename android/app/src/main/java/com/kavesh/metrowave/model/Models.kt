@@ -171,6 +171,7 @@ data class BrowseItem(
     val title: String,
     val params: String? = null,
     val thumbnail: String? = null,
+    val stripeColor: Long? = null,
 )
 
 @Serializable
@@ -272,6 +273,7 @@ sealed class YTItem {
         val title: String,
         val params: String? = null,
         val thumbnail: String? = null,
+        val stripeColor: Long? = null,
     ) : YTItem()
 
     val itemId: String
@@ -426,6 +428,7 @@ data class QueueSnapshotDto(
     val canNext: Boolean = false,
     val canPrevious: Boolean = false,
     val sourceTitle: String? = null,
+    val hasContinuation: Boolean = false,
 )
 
 @Serializable
@@ -519,7 +522,15 @@ data class LyricsWord(
     val startTime: Double,
     val endTime: Double,
     val hasTrailingSpace: Boolean = false,
-)
+    val isBackground: Boolean = false,
+    val isLineTimed: Boolean = false,
+) {
+    val startTimeMs: Long
+        get() = (startTime * 1000.0).toLong().coerceAtLeast(0L)
+
+    val endTimeMs: Long
+        get() = (endTime * 1000.0).toLong().coerceAtLeast(startTimeMs)
+}
 
 @Serializable
 data class LyricsLine(
@@ -528,6 +539,11 @@ data class LyricsLine(
     val words: List<LyricsWord>? = null,
     val romanizedText: String? = null,
     val translatedText: String? = null,
+    val agent: String? = null,
+    val endTime: Long? = null,
+    val isBackground: Boolean = false,
+    val backgroundText: String? = null,
+    val backgroundTranslatedText: String? = null,
 )
 
 @Serializable
@@ -604,6 +620,12 @@ data class SettingsSnapshotDto(
     val themePaletteStyle: Int = 0,
     val pureBlack: Boolean = false,
     val dynamicTheme: Boolean = true,
+    val materialYouEnabled: Boolean = false,
+    val selectedThemeColor: Int = 0,
+    val themePreset: String = "dark",
+    val onboardingCompleted: Boolean = false,
+    val preferredGenres: String = "",
+    val favoriteSeedsJson: String = "",
     val audioQuality: Int = 0,
     val audioNormalization: Boolean = true,
     val loudnessLevel: Int = 2,
@@ -618,6 +640,7 @@ data class SettingsSnapshotDto(
     val preferWordSyncedLyrics: Boolean = true,
     val sponsorBlockEnabled: Boolean = true,
     val hideRecentSearches: Boolean = false,
+    val hidePodcasts: Boolean = true,
     val appLanguage: String = "SYSTEM",
     val contentCountry: String = "US",
     val contentLanguage: String = "en",

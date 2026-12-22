@@ -585,7 +585,7 @@ fn parse_inline_words(
     if matches.is_empty() {
         return (body.trim().to_string(), None);
     }
-    let mut words = Vec::new();
+    let mut words: Vec<WordTimestamp> = Vec::new();
     let mut assembled = String::new();
     for i in 0..matches.len() {
         let m = matches[i].get(0).unwrap();
@@ -602,6 +602,13 @@ fn parse_inline_words(
         let trailing_space = raw_seg.ends_with(' ');
         let word_text = raw_seg.trim_end().to_string();
         if word_text.is_empty() {
+            if raw_seg.chars().any(char::is_whitespace)
+                && let Some(prev) = words.last_mut()
+                && !prev.has_trailing_space
+            {
+                prev.has_trailing_space = true;
+                assembled.push(' ');
+            }
             continue;
         }
         let end_ms = matches
@@ -777,6 +784,11 @@ pub fn parse_ttml_to_mlx(
                 } else if let Some(ref mut span) = current_span {
                     span.text.push_str(&t);
                 } else if let Some(ref mut line) = current_line {
+                    if t.chars().any(char::is_whitespace)
+                        && let Some(prev) = line.words.last_mut()
+                    {
+                        prev.has_trailing_space = true;
+                    }
                     line.plain.push_str(&t);
                 }
             }

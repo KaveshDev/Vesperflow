@@ -61,15 +61,21 @@ pub fn app_logo_rgba() -> (Vec<u8>, u32, u32) {
 
 /// Decodes an image and center-crops/scales it to an exact square `max_dim x max_dim`
 /// so widescreen (16:9) video thumbnails never overflow `cover_art_widget` bounds.
-pub fn decode_resized_handle(bytes: &[u8], max_dim: u32) -> ImageHandle {
-    let dim = max_dim.max(1);
-    if let Ok(img) = image::load_from_memory(bytes) {
-        let thumb = img.resize_to_fill(dim, dim, image::imageops::FilterType::Triangle);
-        let rgba = thumb.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        return ImageHandle::from_rgba(w.max(1), h.max(1), rgba.into_raw());
+pub fn try_decode_resized_handle(bytes: &[u8], max_dim: u32) -> Option<ImageHandle> {
+    if bytes.is_empty() {
+        return None;
     }
-    ImageHandle::from_bytes(bytes.to_vec())
+    let dim = max_dim.max(1);
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.resize_to_fill(dim, dim, image::imageops::FilterType::Triangle);
+    let rgba = thumb.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(ImageHandle::from_rgba(w.max(1), h.max(1), rgba.into_raw()))
+}
+
+pub fn decode_resized_handle(bytes: &[u8], max_dim: u32) -> ImageHandle {
+    try_decode_resized_handle(bytes, max_dim)
+        .unwrap_or_else(|| ImageHandle::from_bytes(bytes.to_vec()))
 }
 
 pub fn app_logo_handle() -> ImageHandle {

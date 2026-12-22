@@ -220,9 +220,32 @@ pub enum ModalOverlay {
     CreatePlaylist,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OnboardingSeed {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub thumbnail: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Noop,
+    OpenOnboarding,
+    SkipOnboarding,
+    FinishOnboarding,
+    OnboardingStep(usize),
+    OnboardingSelectCountry(String),
+    OnboardingToggleGenre(String),
+    OnboardingSearchChanged(String),
+    OnboardingSearchSubmit,
+    OnboardingSearchLoaded(Result<Vec<OnboardingSeed>, String>),
+    OnboardingSuggestionsLoaded(Vec<(String, String)>, Vec<OnboardingSeed>),
+    OnboardingToggleSeed(OnboardingSeed),
     Tick,
     MainWindowOpened(window::Id),
     MiniWindowOpened(window::Id),
@@ -511,7 +534,6 @@ pub enum Message {
     DismissCrashReport,
     ClearCrashReports,
     ReloadLogs,
-    FinishOnboarding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +544,16 @@ pub enum ListenTogetherUiAction {
 }
 
 pub struct DesktopAppState {
+    pub onboarding_step: usize,
+    pub onboarding_country: String,
+    pub onboarding_genres: Vec<String>,
+    pub onboarding_seeds: Vec<OnboardingSeed>,
+    pub onboarding_search_query: String,
+    pub onboarding_searching: bool,
+    pub onboarding_search_results: Vec<OnboardingSeed>,
+    pub onboarding_suggestions: Vec<OnboardingSeed>,
+    pub onboarding_genre_thumbs: HashMap<String, String>,
+    pub onboarding_suggestions_loading: bool,
     pub ctrl: Arc<AppController>,
     pub main_window: Option<window::Id>,
     pub mini_window: Option<window::Id>,
@@ -639,7 +671,11 @@ pub struct DesktopAppState {
     pub previous_volume: f32,
     pub stream_request_id: u64,
     pub stream_loading: bool,
+    pub stream_retry_count: u8,
+    pub active_stream_client_id: Option<String>,
+    pub stream_client_confirmed: bool,
     pub last_telemetry_error_shown: Option<(String, String)>,
+    pub history_recorded_song_id: Option<String>,
     pub last_scrobbled_song_id: Option<String>,
     pub current_lyrics: Option<LyricsEntity>,
     pub parsed_lyrics: Vec<LyricsEntry>,
@@ -798,10 +834,12 @@ impl DesktopAppState {
         let main_realtime = main_visible
             && (self.video_mode_active
                 || shader_bg
+                || self.right_panel == RightPanelMode::Lyrics
                 || (self.fullscreen_player && show_spectrum)
                 || show_spectrum);
         let mini_realtime = self.mini_window.is_some() && show_spectrum;
-        main_realtime || mini_realtime
+        let lyrics_realtime = self.lyrics_window.is_some();
+        main_realtime || mini_realtime || lyrics_realtime
     }
 
     pub fn has_visible_playback_ui(&self) -> bool {
@@ -814,8 +852,17 @@ impl DesktopAppState {
         self.telemetry.is_playing
     }
 
+    pub fn is_awaiting_stream_playback(&self) -> bool {
+        let Some(song) = self.current_song() else {
+            return false;
+        };
+        self.stream_loading
+            || self.telemetry.error.is_some()
+            || self.telemetry.track_id.as_deref() != Some(song.id.as_str())
+    }
+
     pub fn insert_cover_handle(&mut self, url: String, handle: ImageHandle) {
-        const MAX_UI_COVERS: usize = 64;
+        const MAX_UI_COVERS: usize = 256;
         self.cover_lru_tick = self.cover_lru_tick.wrapping_add(1);
         let tick = self.cover_lru_tick;
         self.cover_handles.insert(url.clone(), handle);

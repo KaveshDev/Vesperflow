@@ -89,7 +89,8 @@ use crate::shader_bg::{PADDED_TEX_DIM, PreblurredArtwork};
 use crate::shortcuts::{ShortcutAction, resolve_shortcut};
 use crate::state::{
     DesktopAppState, LibraryTab, ListenTogetherUiAction, Message, ModalOverlay, NavDestination,
-    RightPanelMode, SettingsPageId, StatsRange, browse_cache_key, song_thumbnail_url,
+    OnboardingSeed, RightPanelMode, SettingsPageId, StatsRange, browse_cache_key,
+    song_thumbnail_url,
 };
 use metrolist_media::player::MusicPlayer;
 use metrolist_settings::keys::{
@@ -405,6 +406,8 @@ fn boot_app(
     let has_pending_crash = ctrl.crash_store.pending_report_id().is_some();
     let initial_modal = if has_pending_crash {
         ModalOverlay::CrashRecovery
+    } else if !s.get_bool(metrolist_settings::keys::ONBOARDING_COMPLETED, false) {
+        ModalOverlay::Onboarding
     } else {
         ModalOverlay::None
     };
@@ -413,6 +416,23 @@ fn boot_app(
     let log_tail = read_log_tail(&ctrl.paths.logs_dir().join("app.log"));
 
     let mut state = DesktopAppState {
+        onboarding_step: 0,
+        onboarding_country: s.content_country(),
+        onboarding_genres: s
+            .get_string(metrolist_settings::keys::PREFERRED_GENRES, "")
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        onboarding_seeds: parse_onboarding_seeds(
+            &s.get_string(metrolist_settings::keys::FAVORITE_SEEDS_JSON, "[]"),
+        ),
+        onboarding_search_query: String::new(),
+        onboarding_searching: false,
+        onboarding_search_results: Vec::new(),
+        onboarding_suggestions: Vec::new(),
+        onboarding_genre_thumbs: HashMap::new(),
+        onboarding_suggestions_loading: false,
         ctrl: Arc::clone(&ctrl),
         main_window: None,
         mini_window: None,
@@ -516,7 +536,11 @@ fn boot_app(
         previous_volume: if volume > 0.01 { volume } else { 1.0 },
         stream_request_id: 0,
         stream_loading: false,
+        stream_retry_count: 0,
+        active_stream_client_id: None,
+        stream_client_confirmed: false,
         last_telemetry_error_shown: None,
+        history_recorded_song_id: None,
         last_scrobbled_song_id: None,
         current_lyrics: None,
         parsed_lyrics: Vec::new(),
@@ -575,7 +599,8 @@ fn boot_app(
     let (w, h) = state.ctrl.settings.saved_window_size();
     let enable_sys_frame = state.ctrl.settings.enable_system_window_frame();
     let (main_id, open_task) = window::open(window::Settings {
-        size: Size::new(w as f32, h as f32),
+        size: Size::new(w as f32, h.min(680) as f32),
+        position: window::Position::Centered,
         min_size: Some(Size::new(820.0, 560.0)),
         decorations: enable_sys_frame,
         exit_on_close_request: false,
@@ -641,8 +666,22 @@ fn boot_app(
             .iter()
             .filter_map(|sd| sd.thumbnail_url.clone()),
     );
+    startup_urls.extend(app.state.history_rows.iter().take(40).filter_map(|h| {
+        h.thumbnail_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                (!h.song_id.is_empty() && !h.song_id.starts_with("local_"))
+                    .then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", h.song_id))
+            })
+    }));
     if !startup_urls.is_empty() {
         tasks.push(app.fetch_missing_covers(startup_urls));
+    }
+
+    if app.state.modal == ModalOverlay::Onboarding {
+        app.state.onboarding_suggestions_loading = true;
+        tasks.push(load_onboarding_suggestions_task(Arc::clone(&ctrl)));
     }
 
     // Startup background loads
@@ -726,7 +765,9 @@ impl DesktopApp {
 
         if self.state.has_active_animations() {
             subs.push(window::frames().map(|_| Message::Tick));
-        } else if self.state.has_visible_realtime_meter() {
+        } else if self.state.has_visible_realtime_meter()
+            || self.state.is_awaiting_stream_playback()
+        {
             subs.push(iced::time::every(Duration::from_millis(45)).map(|_| Message::Tick));
         } else if self.state.is_steady_playing() && self.state.has_visible_playback_ui() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick));
@@ -749,6 +790,214 @@ impl DesktopApp {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Noop => Task::none(),
+            Message::OpenOnboarding => {
+                self.state.onboarding_step = 0;
+                self.state.modal = ModalOverlay::Onboarding;
+                if self.state.onboarding_suggestions.is_empty()
+                    || self.state.onboarding_genre_thumbs.is_empty()
+                {
+                    self.state.onboarding_suggestions_loading = true;
+                    return load_onboarding_suggestions_task(Arc::clone(&self.state.ctrl));
+                }
+                Task::none()
+            }
+            Message::SkipOnboarding => {
+                self.state
+                    .ctrl
+                    .settings
+                    .set_bool(metrolist_settings::keys::ONBOARDING_COMPLETED, true);
+                self.state.modal = ModalOverlay::None;
+                Task::none()
+            }
+            Message::FinishOnboarding => {
+                self.state
+                    .ctrl
+                    .settings
+                    .set_bool(metrolist_settings::keys::ONBOARDING_COMPLETED, true);
+                self.state
+                    .ctrl
+                    .settings
+                    .set_string("contentCountry", &self.state.onboarding_country);
+                let genres_csv = self.state.onboarding_genres.join(",");
+                self.state
+                    .ctrl
+                    .settings
+                    .set_string(metrolist_settings::keys::PREFERRED_GENRES, &genres_csv);
+                let seeds_json = serde_json::to_string(&self.state.onboarding_seeds)
+                    .unwrap_or_else(|_| "[]".to_string());
+                self.state
+                    .ctrl
+                    .settings
+                    .set_string(metrolist_settings::keys::FAVORITE_SEEDS_JSON, &seeds_json);
+                self.state.ctrl.sync_settings_to_innertube_and_player();
+                self.state.modal = ModalOverlay::None;
+                self.state.active_home_chip = None;
+                self.state.explore_page = None;
+                self.state.charts_page = None;
+                self.state.push_toast("Personalization saved!");
+                let ctrl = Arc::clone(&self.state.ctrl);
+                let mut tasks = vec![Task::perform(
+                    async move { ctrl.load_home(None, None).await.map_err(|e| e.to_string()) },
+                    Message::HomeLoaded,
+                )];
+                if let NavDestination::Search(ref q) = self.state.destination
+                    && !q.trim().is_empty()
+                {
+                    tasks.push(self.run_search(q.clone(), self.state.search_filter));
+                }
+                Task::batch(tasks)
+            }
+            Message::OnboardingStep(step) => {
+                self.state.onboarding_step = step.min(2);
+                Task::none()
+            }
+            Message::OnboardingSelectCountry(code) => {
+                self.state.onboarding_country = code.clone();
+                let lang = self.state.ctrl.settings.app_language();
+                self.state.ctrl.set_locale(&code, &lang);
+                self.state.onboarding_suggestions_loading = true;
+                load_onboarding_suggestions_task(Arc::clone(&self.state.ctrl))
+            }
+            Message::OnboardingToggleGenre(genre) => {
+                if let Some(pos) = self
+                    .state
+                    .onboarding_genres
+                    .iter()
+                    .position(|g| g == &genre)
+                {
+                    self.state.onboarding_genres.remove(pos);
+                } else {
+                    self.state.onboarding_genres.push(genre);
+                }
+                Task::none()
+            }
+            Message::OnboardingSearchChanged(q) => {
+                self.state.onboarding_search_query = q;
+                Task::none()
+            }
+            Message::OnboardingSearchSubmit => {
+                let q = self.state.onboarding_search_query.trim().to_string();
+                if q.is_empty() {
+                    self.state.onboarding_search_results.clear();
+                    return Task::none();
+                }
+                self.state.onboarding_searching = true;
+                let ctrl = Arc::clone(&self.state.ctrl);
+                Task::perform(
+                    async move {
+                        let (art_res, song_res) = tokio::join!(
+                            ctrl.youtube.search_filtered(
+                                &q,
+                                metrolist_innertube::models::SearchFilter::Artist
+                            ),
+                            ctrl.youtube.search_filtered(
+                                &q,
+                                metrolist_innertube::models::SearchFilter::Song
+                            ),
+                        );
+                        let mut out = Vec::new();
+                        let mut seen = HashSet::new();
+                        let art_err = art_res.as_ref().err().map(|e| e.to_string());
+                        if let Ok(page) = art_res {
+                            for item in page.sections.into_iter().flat_map(|s| s.items).take(8) {
+                                if let YTItem::Artist(a) = item
+                                    && seen.insert(a.id.clone())
+                                {
+                                    out.push(OnboardingSeed {
+                                        id: a.id,
+                                        title: a.title,
+                                        subtitle: a
+                                            .subscribers
+                                            .unwrap_or_else(|| "Artist".to_string()),
+                                        kind: "artist".to_string(),
+                                        thumbnail: a.thumbnail.unwrap_or_default(),
+                                    });
+                                }
+                            }
+                        }
+                        if let Ok(page) = song_res {
+                            for item in page.sections.into_iter().flat_map(|s| s.items).take(12) {
+                                if let YTItem::Song(s) = item
+                                    && seen.insert(s.id.clone())
+                                {
+                                    let thumb = song_thumbnail_url(&s).unwrap_or_default();
+                                    let sub = s
+                                        .artists
+                                        .first()
+                                        .map(|a| format!("Song · {}", a.name))
+                                        .unwrap_or_else(|| "Song".to_string());
+                                    out.push(OnboardingSeed {
+                                        id: s.id,
+                                        title: s.title,
+                                        subtitle: sub,
+                                        kind: "song".to_string(),
+                                        thumbnail: thumb,
+                                    });
+                                }
+                            }
+                        }
+                        if out.is_empty()
+                            && let Some(e) = art_err
+                        {
+                            return Err(e);
+                        }
+                        Ok(out)
+                    },
+                    Message::OnboardingSearchLoaded,
+                )
+            }
+            Message::OnboardingSearchLoaded(res) => {
+                self.state.onboarding_searching = false;
+                match res {
+                    Ok(items) => {
+                        let urls: Vec<String> = items
+                            .iter()
+                            .filter(|s| !s.thumbnail.is_empty())
+                            .map(|s| s.thumbnail.clone())
+                            .collect();
+                        self.state.onboarding_search_results = items;
+                        self.fetch_missing_covers(urls)
+                    }
+                    Err(e) => {
+                        self.state.push_toast(format!("Search error: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OnboardingSuggestionsLoaded(genre_thumbs, seeds) => {
+                self.state.onboarding_suggestions_loading = false;
+                let mut urls = Vec::new();
+                for (genre, url) in genre_thumbs {
+                    if !url.is_empty() {
+                        urls.push(url.clone());
+                        self.state.onboarding_genre_thumbs.insert(genre, url);
+                    }
+                }
+                for s in &seeds {
+                    if !s.thumbnail.is_empty() {
+                        urls.push(s.thumbnail.clone());
+                    }
+                }
+                if !seeds.is_empty() {
+                    self.state.onboarding_suggestions = seeds;
+                }
+                self.fetch_missing_covers(urls)
+            }
+            Message::OnboardingToggleSeed(seed) => {
+                let pos = self.state.onboarding_seeds.iter().position(|s| {
+                    if !s.id.is_empty() && !seed.id.is_empty() {
+                        s.id == seed.id
+                    } else {
+                        s.title.eq_ignore_ascii_case(&seed.title)
+                    }
+                });
+                if let Some(idx) = pos {
+                    self.state.onboarding_seeds.remove(idx);
+                } else {
+                    self.state.onboarding_seeds.push(seed);
+                }
+                Task::none()
+            }
             Message::Tick => self.handle_tick(),
 
             Message::MainWindowOpened(id) => {
@@ -1481,7 +1730,13 @@ impl DesktopApp {
             Message::HomeLoaded(res) => {
                 self.state.home_loading = false;
                 match res {
-                    Ok(home) => {
+                    Ok(mut home) => {
+                        let filter_cfg = metrolist_core::ContentFilterConfig::from_settings(
+                            &self.state.ctrl.settings,
+                        );
+                        if filter_cfg.hide_podcasts {
+                            filter_non_music_sections(&mut home.sections);
+                        }
                         let urls = collect_home_cover_urls(&home);
                         self.state.home_page = Some(home);
                         self.fetch_missing_covers(urls)
@@ -1506,7 +1761,13 @@ impl DesktopApp {
                 )
             }
             Message::ExploreLoaded(res) => match res {
-                Ok(page) => {
+                Ok(mut page) => {
+                    let filter_cfg = metrolist_core::ContentFilterConfig::from_settings(
+                        &self.state.ctrl.settings,
+                    );
+                    if filter_cfg.hide_podcasts {
+                        filter_non_music_sections(&mut page.sections);
+                    }
                     let urls = collect_browse_cover_urls(&page);
                     self.state.explore_page = Some(page);
                     self.fetch_missing_covers(urls)
@@ -1517,7 +1778,13 @@ impl DesktopApp {
                 }
             },
             Message::ChartsLoaded(res) => match res {
-                Ok(page) => {
+                Ok(mut page) => {
+                    let filter_cfg = metrolist_core::ContentFilterConfig::from_settings(
+                        &self.state.ctrl.settings,
+                    );
+                    if filter_cfg.hide_podcasts {
+                        filter_non_music_sections(&mut page.sections);
+                    }
                     let urls = collect_browse_cover_urls(&page);
                     self.state.charts_page = Some(page);
                     self.fetch_missing_covers(urls)
@@ -1579,7 +1846,13 @@ impl DesktopApp {
                 }
             },
             Message::BrowseLoaded(id, res) => match res {
-                Ok(page) => {
+                Ok(mut page) => {
+                    let filter_cfg = metrolist_core::ContentFilterConfig::from_settings(
+                        &self.state.ctrl.settings,
+                    );
+                    if filter_cfg.hide_podcasts {
+                        filter_non_music_sections(&mut page.sections);
+                    }
                     let urls = collect_browse_cover_urls(&page);
                     self.state.browse_cache.insert(id, page);
                     self.fetch_missing_covers(urls)
@@ -1803,12 +2076,20 @@ impl DesktopApp {
                     "INFO",
                     "Player",
                     &format!(
-                        "Resolved stream for {song_id} (has_video={})",
-                        video_url.is_some()
+                        "Resolved stream for {song_id} (has_video={}, client={})",
+                        video_url.is_some(),
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|s| s.client_id.as_deref())
+                            .unwrap_or("local")
                     ),
                 );
                 match result {
                     Ok(src) => {
+                        self.state.active_stream_client_id = src.client_id.clone();
+                        self.state.stream_client_confirmed = false;
+                        self.state.last_telemetry_error_shown = None;
                         self.state.ctrl.player.load(src.spec.clone(), true);
                         self.state.current_video_url = src.video_url.clone();
                         self.state.video_frame = None;
@@ -1846,7 +2127,21 @@ impl DesktopApp {
                         Task::batch(tasks)
                     }
                     Err(e) => {
-                        self.state.push_toast(format!("Stream error: {e}"));
+                        let _ = self.state.ctrl.log_writer.append_line(
+                            "ERROR",
+                            "Player",
+                            &format!("Stream resolve failed for {song_id}: {e}"),
+                        );
+                        if self.state.stream_retry_count < 3
+                            && let Some(song) = self.state.current_song().cloned()
+                            && song.id == song_id
+                        {
+                            self.state.stream_retry_count += 1;
+                            let _ = self.state.ctrl.song_cache.evict(&song_id);
+                            return self.retry_resolve_stream(song, false);
+                        }
+                        self.state
+                            .push_toast(format!("Could not play track (try another source): {e}"));
                         Task::none()
                     }
                 }
@@ -1956,6 +2251,9 @@ impl DesktopApp {
                             .ctrl
                             .settings
                             .set_bool(metrolist_settings::keys::MUSIC_VIDEO_PLAYBACK_ENABLED, true);
+                        self.state.stream_retry_count = 0;
+                        self.state.active_stream_client_id = None;
+                        self.state.stream_client_confirmed = false;
                         return self.start_current_track(true);
                     }
                 } else {
@@ -3264,14 +3562,6 @@ impl DesktopApp {
                     read_log_tail(&self.state.ctrl.paths.logs_dir().join("app.log"));
                 Task::none()
             }
-            Message::FinishOnboarding => {
-                self.state
-                    .ctrl
-                    .settings
-                    .set_bool("onboardingCompleted", true);
-                self.state.modal = ModalOverlay::None;
-                Task::none()
-            }
         }
     }
 
@@ -3384,19 +3674,45 @@ impl DesktopApp {
             self.state.toast_anim = 0.0;
         }
 
-        if let Some(ref err) = self.state.telemetry.error
-            && let Some(tid) = self.state.telemetry.track_id.clone()
-        {
+        if let Some(ref err) = self.state.telemetry.error {
+            let tid = self
+                .state
+                .telemetry
+                .track_id
+                .clone()
+                .or_else(|| self.state.current_song().map(|s| s.id.clone()))
+                .unwrap_or_default();
             let already_shown = self
                 .state
                 .last_telemetry_error_shown
                 .as_ref()
                 .is_some_and(|(id, e)| id == &tid && e == err);
             if !already_shown {
+                let is_current = self
+                    .state
+                    .current_song()
+                    .is_some_and(|s| tid.is_empty() || s.id == tid);
                 let err_msg = err.clone();
-                self.state.last_telemetry_error_shown = Some((tid, err_msg.clone()));
-                self.state
-                    .push_toast(format!("Audio playback error: {err_msg}"));
+                self.state.last_telemetry_error_shown = Some((tid.clone(), err_msg.clone()));
+                let _ = self.state.ctrl.log_writer.append_line(
+                    "ERROR",
+                    "Audio",
+                    &format!("Playback error on {tid}: {err_msg}"),
+                );
+                if is_current {
+                    if self.state.stream_retry_count < 3
+                        && let Some(song) = self.state.current_song().cloned()
+                    {
+                        self.state.stream_retry_count += 1;
+                        if let Some(cid) = self.state.active_stream_client_id.take() {
+                            self.state.ctrl.mark_stream_client_failed(&cid);
+                        }
+                        let _ = self.state.ctrl.song_cache.evict(&song.id);
+                        return self.retry_resolve_stream(song, false);
+                    }
+                    self.state
+                        .push_toast(format!("Audio playback error: {err_msg}"));
+                }
             }
         }
 
@@ -3445,16 +3761,46 @@ impl DesktopApp {
             let pos = self.state.telemetry.position_ms;
             let dur = self.state.telemetry.duration_ms.max(0);
             if self.state.telemetry.is_playing
+                && pos >= 1_500
+                && !self.state.stream_client_confirmed
+                && self.state.telemetry.track_id.as_deref() == Some(song.id.as_str())
+            {
+                self.state.stream_client_confirmed = true;
+                if let Some(ref cid) = self.state.active_stream_client_id {
+                    self.state.ctrl.mark_stream_client_succeeded(cid);
+                }
+            }
+            if self.state.telemetry.is_playing
+                && pos >= 6_000
+                && self.state.history_recorded_song_id.as_deref() != Some(&song.id)
+                && self.state.telemetry.track_id.as_deref() == Some(song.id.as_str())
+                && !self
+                    .state
+                    .ctrl
+                    .settings
+                    .get_bool("pauseListenHistory", false)
+            {
+                self.state.history_recorded_song_id = Some(song.id.clone());
+                self.state.ctrl.record_local_history(&song, pos);
+                self.state.reload_library_snapshots();
+            }
+            if self.state.telemetry.is_playing
                 && dur > 30_000
                 && self.state.last_scrobbled_song_id.as_deref() != Some(&song.id)
                 && pos >= (dur / 2).min(240_000)
             {
+                let already_recorded =
+                    self.state.history_recorded_song_id.as_deref() == Some(&song.id);
                 self.state.last_scrobbled_song_id = Some(song.id.clone());
                 let ctrl = Arc::clone(&self.state.ctrl);
                 let song_scrobble = song.clone();
                 tasks.push(Task::perform(
                     async move {
-                        ctrl.record_play_and_scrobble(&song_scrobble, pos).await;
+                        if already_recorded {
+                            ctrl.scrobble_track_only(&song_scrobble).await;
+                        } else {
+                            ctrl.record_play_and_scrobble(&song_scrobble, pos).await;
+                        }
                         ctrl.pending_scrobble_count()
                     },
                     |cnt| Message::SetI32Setting("pendingScrobbleUiCount", cnt as i32),
@@ -3851,9 +4197,13 @@ impl DesktopApp {
             | NavDestination::Wrapped
             | NavDestination::Downloads => {
                 self.state.reload_library_snapshots();
-                Task::none()
+                let urls = self.collect_local_snapshot_cover_urls();
+                self.fetch_missing_covers(urls)
             }
-            _ => Task::none(),
+            _ => {
+                let urls = self.collect_cached_destination_cover_urls(dest);
+                self.fetch_missing_covers(urls)
+            }
         }
     }
 
@@ -3959,11 +4309,25 @@ impl DesktopApp {
         Task::perform(
             async move {
                 if let Some(f) = filter {
-                    let page = ctrl
-                        .youtube
-                        .search_filtered(&query, f)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let mut page = if f == metrolist_innertube::models::SearchFilter::Song {
+                        ctrl.search_songs_with_omv(&query)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        ctrl.youtube
+                            .search_filtered(&query, f)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    };
+                    if ctrl.content_filter_config().hide_podcasts
+                        && !matches!(
+                            f,
+                            metrolist_innertube::models::SearchFilter::Podcast
+                                | metrolist_innertube::models::SearchFilter::Episode
+                        )
+                    {
+                        filter_non_music_sections(&mut page.sections);
+                    }
                     Ok((
                         query,
                         Some(f),
@@ -3974,11 +4338,26 @@ impl DesktopApp {
                         Some(page),
                     ))
                 } else {
-                    let summary = ctrl
-                        .youtube
-                        .search_summary(&query)
+                    let mut summary = ctrl
+                        .search_summary_with_omv(&query)
                         .await
                         .map_err(|e| e.to_string())?;
+                    if ctrl.content_filter_config().hide_podcasts {
+                        summary.summaries.retain_mut(|g| {
+                            if is_non_music_title(&g.title) {
+                                return false;
+                            }
+                            g.items.retain(|it| match it {
+                                YTItem::Song(s) => !is_non_music_title(&s.title),
+                                YTItem::Playlist(p) => !is_non_music_title(&p.title),
+                                YTItem::Album(a) => !is_non_music_title(&a.title),
+                                YTItem::Artist(a) => !is_non_music_title(&a.title),
+                                YTItem::Podcast(_) | YTItem::Episode(_) => false,
+                                YTItem::Browse(b) => !is_non_music_title(&b.title),
+                            });
+                            !g.items.is_empty()
+                        });
+                    }
                     Ok((query, None, summary, None))
                 }
             },
@@ -4076,6 +4455,10 @@ impl DesktopApp {
         self.state.sponsorblock_segments.clear();
         self.state.translated_lyrics_lines.clear();
         self.state.stream_loading = true;
+        self.state.stream_retry_count = 0;
+        self.state.active_stream_client_id = None;
+        self.state.stream_client_confirmed = false;
+        self.state.history_recorded_song_id = None;
         self.state.last_telemetry_error_shown = None;
         self.state.stream_request_id = self.state.stream_request_id.wrapping_add(1);
         let req_id = self.state.stream_request_id;
@@ -4090,11 +4473,16 @@ impl DesktopApp {
         let song_stream = song.clone();
         tasks.push(Task::perform(
             async move {
-                let res = ctrl_stream
+                let mut res = ctrl_stream
                     .resolve_playback_source(&song_stream, want_video)
-                    .await
-                    .map(Box::new)
-                    .map_err(|e| e.to_string());
+                    .await;
+                if res.is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    res = ctrl_stream
+                        .resolve_playback_source(&song_stream, false)
+                        .await;
+                }
+                let res = res.map(Box::new).map_err(|e| e.to_string());
                 let vurl = res.as_ref().ok().and_then(|s| s.video_url.clone());
                 (req_id, song_stream.id, vurl, res)
             },
@@ -4160,29 +4548,221 @@ impl DesktopApp {
             }
         } else if !locked && (len <= 1 || cur + 3 >= len) && !song.is_local {
             let ctrl_rad = Arc::clone(&self.state.ctrl);
+            let song_rad = song.clone();
             tasks.push(Task::perform(
                 async move {
-                    let first = ctrl_rad
-                        .youtube
-                        .next_up(Some(&sid), pl_id.as_deref(), None, cont.as_deref())
-                        .await;
-                    match first {
-                        Ok((items, next_c)) if !items.is_empty() => (sid, items, next_c),
-                        _ if pl_id.is_some() || cont.is_some() => {
-                            match ctrl_rad.youtube.next_up(Some(&sid), None, None, None).await {
-                                Ok((items, next_c)) => (sid, items, next_c),
-                                Err(_) => (sid, Vec::new(), None),
-                            }
-                        }
-                        _ => (sid, Vec::new(), None),
+                    if let Some(ref tok) = cont
+                        && let Ok((items, next_c)) =
+                            ctrl_rad.youtube.next_up(None, None, None, Some(tok)).await
+                        && !items.is_empty()
+                    {
+                        return (sid, items, next_c);
+                    }
+                    if let Some(ref pid) = pl_id
+                        && let Ok((items, next_c)) = ctrl_rad
+                            .youtube
+                            .next_up(Some(&sid), Some(pid), None, None)
+                            .await
+                        && !items.is_empty()
+                    {
+                        return (sid, items, next_c);
+                    }
+                    let (items, next_c) = ctrl_rad.build_radio_recommendations(&song_rad).await;
+                    (sid, items, next_c)
+                },
+                |(s, items, c)| {
+                    if items.is_empty() {
+                        Message::Noop
+                    } else {
+                        Message::RadioContinuationLoaded(s, items, c)
                     }
                 },
-                |(s, items, c)| Message::RadioContinuationLoaded(s, items, c),
             ));
         }
 
         self.broadcast_smtc();
         Task::batch(tasks)
+    }
+
+    fn retry_resolve_stream(&mut self, song: SongItem, want_video: bool) -> Task<Message> {
+        self.state.stream_loading = true;
+        self.state.stream_request_id = self.state.stream_request_id.wrapping_add(1);
+        let req_id = self.state.stream_request_id;
+        let ctrl_stream = Arc::clone(&self.state.ctrl);
+        Task::perform(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let res = ctrl_stream
+                    .resolve_playback_source(&song, want_video)
+                    .await
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let vurl = res.as_ref().ok().and_then(|s| s.video_url.clone());
+                (req_id, song.id, vurl, res)
+            },
+            |(request_id, song_id, video_url, result)| Message::StreamResolved {
+                request_id,
+                song_id,
+                video_url,
+                result,
+            },
+        )
+    }
+
+    fn collect_local_snapshot_cover_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        for s in &self.state.lib_songs {
+            if let Some(ref u) = s.song.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            } else if !s.song.is_local && !s.song.id.is_empty() {
+                urls.push(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    s.song.id
+                ));
+            }
+        }
+        for a in &self.state.lib_albums {
+            if let Some(ref u) = a.album.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            }
+        }
+        for ar in &self.state.lib_artists {
+            if let Some(ref u) = ar.artist.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            }
+        }
+        for pl in &self.state.lib_playlists {
+            if let Some(ref u) = pl.playlist.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            }
+        }
+        for sd in &self.state.speed_dial {
+            if let Some(ref u) = sd.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            }
+        }
+        for h in &self.state.history_rows {
+            if let Some(ref u) = h.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            } else if !h.song_id.is_empty() && !h.song_id.starts_with("local_") {
+                urls.push(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    h.song_id
+                ));
+            }
+        }
+        for g in &self.state.stats_songs {
+            if let Some(ref u) = g.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            } else if !g.song_id.is_empty() && !g.song_id.starts_with("local_") {
+                urls.push(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    g.song_id
+                ));
+            }
+        }
+        for d in &self.state.downloaded_entries {
+            if let Some(ref u) = d.thumbnail_url
+                && !u.is_empty()
+            {
+                urls.push(u.clone());
+            } else if !d.song_id.is_empty() && !d.song_id.starts_with("local_") {
+                urls.push(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    d.song_id
+                ));
+            }
+        }
+        urls
+    }
+
+    fn collect_cached_destination_cover_urls(&self, dest: &NavDestination) -> Vec<String> {
+        match dest {
+            NavDestination::Home => self
+                .state
+                .home_page
+                .as_ref()
+                .map(collect_home_cover_urls)
+                .unwrap_or_default(),
+            NavDestination::Explore => self
+                .state
+                .explore_page
+                .as_ref()
+                .map(collect_browse_cover_urls)
+                .unwrap_or_default(),
+            NavDestination::Charts => self
+                .state
+                .charts_page
+                .as_ref()
+                .map(collect_browse_cover_urls)
+                .unwrap_or_default(),
+            NavDestination::Album { id, .. } => self
+                .state
+                .album_cache
+                .get(id)
+                .map(|(alb, songs)| {
+                    let mut u = Vec::new();
+                    if let Some(a) = alb
+                        && let Some(ref url) = a.thumbnail
+                    {
+                        u.push(url.clone());
+                    }
+                    for s in songs {
+                        if let Some(url) = song_thumbnail_url(s) {
+                            u.push(url);
+                        }
+                    }
+                    u
+                })
+                .unwrap_or_default(),
+            NavDestination::Artist { id, .. } | NavDestination::AboutArtist { id, .. } => self
+                .state
+                .artist_cache
+                .get(id)
+                .map(|(_, thumb, page)| {
+                    let mut u = collect_browse_cover_urls(page);
+                    if let Some(t) = thumb {
+                        u.push(t.clone());
+                    }
+                    u
+                })
+                .unwrap_or_default(),
+            NavDestination::Playlist { id, .. } => self
+                .state
+                .playlist_cache
+                .get(id)
+                .map(|(pl, page)| {
+                    let mut u = collect_browse_cover_urls(page);
+                    if let Some(p) = pl
+                        && let Some(ref t) = p.thumbnail
+                    {
+                        u.push(t.clone());
+                    }
+                    u
+                })
+                .unwrap_or_default(),
+            NavDestination::Browse { id, params, .. } => self
+                .state
+                .browse_cache
+                .get(&browse_cache_key(id, params.as_deref()))
+                .map(collect_browse_cover_urls)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     fn fetch_lyrics_task(&mut self, song: SongItem) -> Task<Message> {
@@ -4211,7 +4791,7 @@ impl DesktopApp {
         let sem =
             Arc::clone(COVER_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(6))));
         let mut tasks = Vec::new();
-        for url in urls.into_iter().take(24) {
+        for url in urls {
             if url.is_empty() {
                 continue;
             }
@@ -4231,12 +4811,16 @@ impl DesktopApp {
                     let Some(bytes) = ctrl.image_cache.fetch_or_get(&url).await else {
                         return (url, ImageHandle::from_bytes(Vec::new()), false);
                     };
-                    let handle = tokio::task::spawn_blocking(move || {
-                        assets::decode_resized_handle(&bytes, 128)
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        assets::try_decode_resized_handle(&bytes, 128)
                     })
                     .await
-                    .unwrap_or_else(|_| ImageHandle::from_bytes(Vec::new()));
-                    (url, handle, true)
+                    .ok()
+                    .flatten();
+                    match decoded {
+                        Some(handle) => (url, handle, true),
+                        None => (url, ImageHandle::from_bytes(Vec::new()), false),
+                    }
                 },
                 |(u, handle, ok)| Message::CoverFetched(u, handle, ok),
             ));
@@ -4677,8 +5261,8 @@ impl DesktopApp {
             return window::gain_focus(lid);
         }
         let (id, task) = window::open(window::Settings {
-            size: Size::new(500.0, 122.0),
-            min_size: Some(Size::new(320.0, 88.0)),
+            size: Size::new(640.0, 168.0),
+            min_size: Some(Size::new(400.0, 128.0)),
             decorations: false,
             transparent: true,
             resizable: true,
@@ -4804,7 +5388,8 @@ impl DesktopApp {
         let (w, h) = self.state.ctrl.settings.saved_window_size();
         let enable_sys_frame = self.state.ctrl.settings.enable_system_window_frame();
         let (id, task) = window::open(window::Settings {
-            size: Size::new(w as f32, h as f32),
+            size: Size::new(w as f32, h.min(680) as f32),
+            position: window::Position::Centered,
             min_size: Some(Size::new(820.0, 560.0)),
             decorations: enable_sys_frame,
             exit_on_close_request: false,
@@ -5105,6 +5690,35 @@ fn speed_dial_from_yt(item: &YTItem, index: i32) -> SpeedDialItem {
     }
 }
 
+fn is_non_music_title(title: &str) -> bool {
+    let l = title.to_ascii_lowercase();
+    l.contains("podcast")
+        || l.contains("episode")
+        || l.contains("news")
+        || l.contains("debate")
+        || l.contains("talk show")
+        || l.contains("ram leela")
+        || l.contains("ramleela")
+        || l.contains("sermon")
+        || l.contains("audiobook")
+}
+
+fn filter_non_music_sections(sections: &mut Vec<metrolist_innertube::models::HomeSection>) {
+    sections.retain(|sec| !is_non_music_title(&sec.title));
+    for sec in sections.iter_mut() {
+        sec.items.retain(|it| match it {
+            metrolist_innertube::models::YTItem::Song(s) => !is_non_music_title(&s.title),
+            metrolist_innertube::models::YTItem::Playlist(p) => !is_non_music_title(&p.title),
+            metrolist_innertube::models::YTItem::Album(a) => !is_non_music_title(&a.title),
+            metrolist_innertube::models::YTItem::Artist(a) => !is_non_music_title(&a.title),
+            metrolist_innertube::models::YTItem::Podcast(_)
+            | metrolist_innertube::models::YTItem::Episode(_) => false,
+            metrolist_innertube::models::YTItem::Browse(b) => !is_non_music_title(&b.title),
+        });
+    }
+    sections.retain(|sec| !sec.items.is_empty());
+}
+
 fn collect_home_cover_urls(home: &HomePageData) -> Vec<String> {
     let mut urls = Vec::new();
     for sec in &home.sections {
@@ -5151,6 +5765,201 @@ fn yt_item_thumb(item: &YTItem) -> Option<String> {
         YTItem::Episode(ep) => ep.thumbnail.clone(),
         YTItem::Browse(b) => b.thumbnail.clone(),
     }
+}
+
+fn parse_onboarding_seeds(raw: &str) -> Vec<OnboardingSeed> {
+    if let Ok(structured) = serde_json::from_str::<Vec<OnboardingSeed>>(raw)
+        && !structured.is_empty()
+    {
+        return structured;
+    }
+    if let Ok(vals) = serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        let mut out = Vec::new();
+        for v in vals {
+            if let Some(title) = v.as_str() {
+                let t = title.trim();
+                if !t.is_empty() {
+                    out.push(OnboardingSeed {
+                        id: String::new(),
+                        title: t.to_string(),
+                        subtitle: "Seed".to_string(),
+                        kind: "song".to_string(),
+                        thumbnail: String::new(),
+                    });
+                }
+            } else if let Some(title) = v.get("title").and_then(|x| x.as_str()) {
+                out.push(OnboardingSeed {
+                    id: v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    title: title.to_string(),
+                    subtitle: v
+                        .get("subtitle")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    kind: v
+                        .get("kind")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("song")
+                        .to_string(),
+                    thumbnail: v
+                        .get("thumbnail")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn load_onboarding_suggestions_task(ctrl: Arc<AppController>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let genres = [
+                ("Pop", "pop top hits"),
+                ("Hip-Hop", "hip hop rap hits"),
+                ("Rock", "rock classics hits"),
+                ("Electronic", "electronic edm hits"),
+                ("R&B / Soul", "r&b soul hits"),
+                ("Lo-Fi", "lofi chill beats"),
+                ("Bollywood", "bollywood hindi hits"),
+                ("K-Pop", "kpop hits"),
+                ("Latin", "latin reggaeton hits"),
+                ("Jazz", "jazz classics"),
+                ("Classical", "classical piano orchestra"),
+                ("Indie", "indie alternative hits"),
+            ];
+
+            let (
+                charts_res,
+                pop_res,
+                hh_res,
+                rk_res,
+                ed_res,
+                rb_res,
+                lf_res,
+                bw_res,
+                kp_res,
+                lt_res,
+                jz_res,
+                cl_res,
+                ind_res,
+            ) = tokio::join!(
+                ctrl.youtube.charts(),
+                ctrl.youtube
+                    .search_filtered(genres[0].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[1].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[2].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[3].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[4].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[5].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[6].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[7].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[8].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube
+                    .search_filtered(genres[9].1, metrolist_innertube::models::SearchFilter::Song),
+                ctrl.youtube.search_filtered(
+                    genres[10].1,
+                    metrolist_innertube::models::SearchFilter::Song
+                ),
+                ctrl.youtube.search_filtered(
+                    genres[11].1,
+                    metrolist_innertube::models::SearchFilter::Song
+                ),
+            );
+
+            let genre_pages = [
+                (genres[0].0, pop_res),
+                (genres[1].0, hh_res),
+                (genres[2].0, rk_res),
+                (genres[3].0, ed_res),
+                (genres[4].0, rb_res),
+                (genres[5].0, lf_res),
+                (genres[6].0, bw_res),
+                (genres[7].0, kp_res),
+                (genres[8].0, lt_res),
+                (genres[9].0, jz_res),
+                (genres[10].0, cl_res),
+                (genres[11].0, ind_res),
+            ];
+
+            let mut genre_thumbs = Vec::new();
+            for (g_name, res) in genre_pages {
+                if let Ok(page) = res {
+                    let thumb = page
+                        .sections
+                        .iter()
+                        .flat_map(|s| s.items.iter())
+                        .find_map(yt_item_thumb)
+                        .unwrap_or_default();
+                    if !thumb.is_empty() {
+                        genre_thumbs.push((g_name.to_string(), thumb));
+                    }
+                }
+            }
+
+            let mut seeds = Vec::new();
+            let mut seen = HashSet::new();
+            if let Ok(charts) = charts_res {
+                for sec in charts.sections {
+                    for it in sec.items {
+                        match it {
+                            YTItem::Artist(a) if seen.insert(a.id.clone()) => {
+                                seeds.push(OnboardingSeed {
+                                    id: a.id,
+                                    title: a.title,
+                                    subtitle: a
+                                        .subscribers
+                                        .unwrap_or_else(|| "Top Artist".to_string()),
+                                    kind: "artist".to_string(),
+                                    thumbnail: a.thumbnail.unwrap_or_default(),
+                                });
+                            }
+                            YTItem::Song(s) if seen.insert(s.id.clone()) => {
+                                let thumb = song_thumbnail_url(&s).unwrap_or_default();
+                                let sub = s
+                                    .artists
+                                    .first()
+                                    .map(|a| format!("Charting · {}", a.name))
+                                    .unwrap_or_else(|| "Charting Song".to_string());
+                                seeds.push(OnboardingSeed {
+                                    id: s.id,
+                                    title: s.title,
+                                    subtitle: sub,
+                                    kind: "song".to_string(),
+                                    thumbnail: thumb,
+                                });
+                            }
+                            _ => {}
+                        }
+                        if seeds.len() >= 18 {
+                            break;
+                        }
+                    }
+                    if seeds.len() >= 18 {
+                        break;
+                    }
+                }
+            }
+
+            (genre_thumbs, seeds)
+        },
+        |(genre_thumbs, seeds)| Message::OnboardingSuggestionsLoaded(genre_thumbs, seeds),
+    )
 }
 
 async fn import_playlist_url(

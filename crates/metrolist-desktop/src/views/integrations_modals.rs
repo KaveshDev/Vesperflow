@@ -8,7 +8,6 @@ use metrolist_integrations::cast::CastProtocol;
 use metrolist_media::dsp::EqualizerPreset;
 use metrolist_settings::keys::{GLOBAL_HOTKEYS_ENABLED, VARISPEED};
 use metrolist_win::hotkeys::GlobalHotkeyAction;
-use metrolist_win::webview::WebLoginTarget;
 
 use crate::icons::{Icon, render_icon};
 use crate::shortcuts::SHORTCUT_CATALOG;
@@ -852,41 +851,6 @@ pub fn view_crash_modal<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Elem
 
     let body = column![reports_col, actions].spacing(14);
     modal_shell(c, "Session Recovery", 560.0, body.into())
-}
-
-pub fn view_onboarding_modal<'a>(
-    _state: &'a DesktopAppState,
-    c: &MetroColors,
-) -> Element<'a, Message> {
-    let body = column![
-        text(if cfg!(target_os = "macos") {
-            "Welcome to Metrowave for macOS"
-        } else if cfg!(target_os = "linux") {
-            "Welcome to Metrowave for Linux"
-        } else {
-            "Welcome to Metrowave for Windows"
-        })
-            .size(16)
-            .color(c.on_surface),
-        text("Stream music from YouTube Music, organize local audio folders, customize dynamic Material You themes, and tune playback with the 12-band parametric equalizer.")
-            .size(13)
-            .color(c.on_surface_variant),
-        row![
-            button(text("Sign in with YouTube Music").size(13))
-                .padding([9, 16])
-                .style(tonal_btn(c.clone(), false, 16.0))
-                .on_press(Message::OpenWebLogin(WebLoginTarget::YouTubeMusic)),
-            Space::new().width(Length::Fill),
-            button(text("Start Listening").size(13))
-                .padding([9, 18])
-                .style(filled_btn(c.clone(), 16.0))
-                .on_press(Message::FinishOnboarding),
-        ]
-        .align_y(Alignment::Center),
-    ]
-    .spacing(16);
-
-    modal_shell(c, "Metrowave", 480.0, body.into())
 }
 
 pub fn view_metadata_editor_modal<'a>(

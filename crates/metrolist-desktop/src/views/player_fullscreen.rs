@@ -626,12 +626,16 @@ fn view_lyrics_content<'a>(
     .align_y(Alignment::Center);
 
     let pos_ms = state.telemetry.position_ms + i64::from(offset_ms);
-    let active_idx = state
-        .parsed_lyrics
-        .iter()
-        .enumerate()
-        .rfind(|(_, l)| pos_ms >= l.time)
-        .map(|(i, _)| i);
+    let active_idx = if state.lyrics_timing == metrolist_lyrics::LyricsTimingKind::Plain {
+        None
+    } else {
+        state
+            .parsed_lyrics
+            .iter()
+            .enumerate()
+            .rfind(|(_, l)| pos_ms >= l.time)
+            .map(|(i, _)| i)
+    };
 
     let mut body = Column::new().spacing(10).padding([8, 4]);
     if state.lyrics_loading {

@@ -14,14 +14,25 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +79,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -88,6 +100,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -109,6 +122,8 @@ import com.kavesh.metrowave.ui.screens.HomeScreen
 import com.kavesh.metrowave.ui.screens.LibraryScreen
 import com.kavesh.metrowave.ui.screens.ListenTogetherScreen
 import com.kavesh.metrowave.ui.screens.MiniPlayerBar
+import com.kavesh.metrowave.ui.screens.OnboardingScreen
+import com.kavesh.metrowave.ui.screens.RecognitionScreen
 import com.kavesh.metrowave.ui.screens.SearchScreen
 import com.kavesh.metrowave.ui.screens.SettingsScreen
 import com.kavesh.metrowave.ui.screens.SongCollectionDetailScreen
@@ -130,6 +145,122 @@ class MainActivity : ComponentActivity() {
             val state by vm.ui.collectAsStateWithLifecycle()
             MetrowaveTheme(scheme = state.scheme) {
                 MetrowaveRoot(state = state, vm = vm)
+            }
+        }
+    }
+}
+
+/**
+ * 1:1 port of Metrolist's FloatingNavigationBar: pill bar for Home & Library + detached circular Search button.
+ * No Explore tab (matching metrolistgroup/metrolist).
+ */
+@Composable
+private fun MetrolistFloatingNavBar(
+    currentDest: NavDest,
+    onSelect: (NavDest) -> Unit,
+    searchQuery: String,
+    modifier: Modifier = Modifier,
+) {
+    val pillItems = listOf(
+        Triple(NavDest.Home, "Home", Icons.Default.Home),
+        Triple(NavDest.Library, "Library", Icons.Default.LibraryMusic),
+    )
+    val searchSelected = currentDest is NavDest.Search
+
+    Row(
+        modifier = modifier
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            modifier = Modifier.height(64.dp),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            shadowElevation = 6.dp,
+            tonalElevation = 3.dp,
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                pillItems.forEach { (dest, label, icon) ->
+                    val selected = currentDest::class == dest::class
+                    val indicator by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.secondaryContainer
+                        else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0f),
+                        label = "floatingItemIndicator",
+                    )
+                    val contentColor by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        label = "floatingItemContent",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .clip(CircleShape)
+                            .background(indicator)
+                            .selectable(
+                                selected = selected,
+                                onClick = { onSelect(dest) },
+                                role = Role.Tab,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            )
+                            .padding(horizontal = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        AnimatedVisibility(
+                            visible = selected,
+                            enter = fadeIn() + expandHorizontally(spring(dampingRatio = 0.9f, stiffness = 700f)),
+                            exit = fadeOut() + shrinkHorizontally(spring(dampingRatio = 0.9f, stiffness = 700f)),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(imageVector = icon, contentDescription = null, tint = contentColor)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                        }
+                        Text(
+                            text = label,
+                            color = contentColor,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        val searchContainer by animateColorAsState(
+            if (searchSelected) MaterialTheme.colorScheme.secondaryContainer
+            else MaterialTheme.colorScheme.surfaceContainer,
+            label = "floatingSearchContainer",
+        )
+        val searchContent by animateColorAsState(
+            if (searchSelected) MaterialTheme.colorScheme.onSecondaryContainer
+            else MaterialTheme.colorScheme.onSurface,
+            label = "floatingSearchContent",
+        )
+        Surface(
+            onClick = { onSelect(NavDest.Search(searchQuery)) },
+            modifier = Modifier.size(64.dp),
+            shape = CircleShape,
+            color = searchContainer,
+            contentColor = searchContent,
+            shadowElevation = 6.dp,
+            tonalElevation = 3.dp,
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = "Search",
+                )
             }
         }
     }
@@ -192,7 +323,7 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
     LaunchedEffect(state.statusBanner) {
         val msg = state.statusBanner
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
+            snackbarHostState.showSnackbar(vm.sanitizeBannerMessage(msg))
             vm.dismissBanner()
         }
     }
@@ -236,6 +367,11 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                 Text("Failed to initialize Metrowave: ${state.initError}", color = MaterialTheme.colorScheme.error)
             }
         }
+        return
+    }
+
+    if (!state.settings.onboardingCompleted || state.showOnboarding) {
+        OnboardingScreen(state = state, vm = vm)
         return
     }
 
@@ -289,7 +425,6 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         listOf(
-                            Triple(NavDest.Explore, "Explore", Icons.Default.Explore),
                             Triple(NavDest.Charts, "Charts", Icons.AutoMirrored.Filled.TrendingUp),
                             Triple(NavDest.Downloads, "Downloads", Icons.Default.Download),
                             Triple(NavDest.Settings, "Settings", Icons.Default.Settings),
@@ -332,11 +467,30 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
             },
         ) {
             Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) { data ->
+                        Snackbar(
+                            shape = RoundedCornerShape(14.dp),
+                            containerColor = MaterialTheme.colorScheme.inverseSurface,
+                            contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        ) {
+                            Text(
+                                text = data.visuals.message,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                },
                 topBar = {
+                    if (state.dest != NavDest.Recognition) {
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                            containerColor = MaterialTheme.colorScheme.background,
                         ),
                         navigationIcon = {
                             if (state.canGoBack) {
@@ -367,7 +521,7 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                             IconButton(onClick = { vm.navigate(NavDest.Search(state.searchQuery)) }) {
                                 Icon(Icons.Default.Search, contentDescription = "Search")
                             }
-                            IconButton(onClick = triggerRecognition) {
+                            IconButton(onClick = { vm.navigate(NavDest.Recognition) }) {
                                 if (state.recognizing) {
                                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                                 } else {
@@ -386,13 +540,23 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                             }
                         },
                     )
+                    }
                 },
                 bottomBar = {
-                    Column(Modifier.navigationBarsPadding()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         AnimatedVisibility(
                             visible = currentTrack != null,
-                            enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
-                            exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(150)),
+                            enter = slideInVertically(
+                                spring(dampingRatio = 0.9f, stiffness = 700f),
+                            ) { it } + fadeIn(tween(180)),
+                            exit = slideOutVertically(
+                                spring(dampingRatio = 0.9f, stiffness = 700f),
+                            ) { it } + fadeOut(tween(150)),
                         ) {
                             if (currentTrack != null) {
                                 MiniPlayerBar(
@@ -401,24 +565,17 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                                     onOpenSheet = { vm.setPlayerSheetOpen(true) },
                                     onTogglePlayPause = { vm.togglePlayPause() },
                                     onSkipNext = { vm.skipNext() },
+                                    onSkipPrevious = { vm.skipPrevious() },
+                                    modifier = Modifier.padding(bottom = 8.dp),
                                 )
                             }
                         }
-                        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                            listOf(
-                                Triple(NavDest.Home, "Home", Icons.Default.Home),
-                                Triple(NavDest.Search(state.searchQuery), "Search", Icons.Default.Search),
-                                Triple(NavDest.Explore, "Explore", Icons.Default.Explore),
-                                Triple(NavDest.Library, "Library", Icons.Default.LibraryMusic),
-                            ).forEach { (dest, label, icon) ->
-                                val selected = state.dest::class == dest::class
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { vm.navigate(dest) },
-                                    icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label) },
-                                )
-                            }
+                        if (state.dest != NavDest.Recognition) {
+                            MetrolistFloatingNavBar(
+                                currentDest = state.dest,
+                                onSelect = { dest -> vm.navigate(dest) },
+                                searchQuery = state.searchQuery,
+                            )
                         }
                     }
                 },
@@ -427,23 +584,15 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                     targetState = state.dest,
                     transitionSpec = {
                         (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
-                            slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 18 })
-                            .togetherWith(fadeOut(tween(140)))
+                            scaleIn(initialScale = 0.985f, animationSpec = tween(200, easing = FastOutSlowInEasing)) +
+                            slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 24 })
+                            .togetherWith(fadeOut(tween(130)))
                     },
                     label = "screenTransition",
                     modifier = Modifier.fillMaxSize().padding(innerPadding),
                 ) { dest ->
                     when (dest) {
-                        NavDest.Home -> HomeScreen(state, vm) { playlistPickerSong = it }
-                        NavDest.Explore -> BrowseSectionListScreen(
-                            title = "Explore",
-                            page = state.explorePage,
-                            loading = state.detailLoading,
-                            error = state.detailError,
-                            vm = vm,
-                            onRefresh = { vm.loadExplore() },
-                            onAddToPlaylist = { playlistPickerSong = it },
-                        )
+                        NavDest.Home, NavDest.Explore -> HomeScreen(state, vm) { playlistPickerSong = it }
                         NavDest.Charts -> BrowseSectionListScreen(
                             title = "Charts",
                             page = state.chartsPage,
@@ -468,6 +617,7 @@ private fun MetrowaveRoot(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                         NavDest.Statistics -> StatisticsScreen(state, vm)
                         NavDest.Downloads -> DownloadsScreen(state, vm)
                         NavDest.ListenTogether -> ListenTogetherScreen(state, vm)
+                        NavDest.Recognition -> RecognitionScreen(state, vm, onTriggerRecognize = triggerRecognition)
                         NavDest.Settings -> SettingsScreen(state, vm, onOpenLogin = openLogin)
                         is NavDest.Search -> SearchScreen(state, vm) { playlistPickerSong = it }
                         is NavDest.Album -> SongCollectionDetailScreen(

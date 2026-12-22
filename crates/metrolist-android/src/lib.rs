@@ -8,6 +8,7 @@ use std::sync::Arc;
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
+use metrolist_core::filter::{filter_browse_page, filter_search_summary, is_item_blocked};
 use metrolist_core::{AppController, resolve_active_palette};
 use metrolist_db::dao_cache::{all_cached_audio_by_kind, speed_dial_items};
 use metrolist_db::dao_history::{
@@ -34,7 +35,8 @@ use metrolist_media::dsp::{
 use metrolist_media::player::MediaInput;
 use metrolist_settings::keys::{
     AUDIO_BOOST_DB, AUTO_PURE_BLACK, EQUALIZER_CURRENT_PROFILE_JSON, EQUALIZER_ENABLED,
-    HIDE_RECENT_SEARCHES, SPONSOR_BLOCK_ENABLED,
+    FAVORITE_SEEDS_JSON, HIDE_RECENT_SEARCHES, ONBOARDING_COMPLETED, PREFERRED_GENRES,
+    SPONSOR_BLOCK_ENABLED, THEME_PRESET,
 };
 use metrolist_settings::{
     AlbumSortType, ArtistSortType, PlaylistSortType, RepeatMode, SongSortType,
@@ -65,6 +67,12 @@ fn build_settings_snapshot(ctrl: &AppController) -> SettingsSnapshotDto {
         theme_palette_style: s.theme_palette_style().ordinal(),
         pure_black: s.auto_pure_black(),
         dynamic_theme: s.dynamic_theme(),
+        material_you_enabled: s.material_you_enabled(),
+        selected_theme_color: s.selected_theme_color() as i32,
+        theme_preset: s.get_string(THEME_PRESET, "dark"),
+        onboarding_completed: s.get_bool(ONBOARDING_COMPLETED, false),
+        preferred_genres: s.get_string(PREFERRED_GENRES, ""),
+        favorite_seeds_json: s.get_string(FAVORITE_SEEDS_JSON, ""),
         audio_quality: s.get_i32("audioQuality", 0),
         audio_normalization: s.audio_normalization(),
         loudness_level: s.loudness_level().ordinal(),
@@ -79,6 +87,7 @@ fn build_settings_snapshot(ctrl: &AppController) -> SettingsSnapshotDto {
         prefer_word_synced_lyrics: s.get_bool("preferWordSyncedLyrics", true),
         sponsor_block_enabled: s.sponsor_block_enabled(),
         hide_recent_searches: s.get_bool(HIDE_RECENT_SEARCHES, false),
+        hide_podcasts: s.get_bool("hidePodcasts", true),
         app_language: s.app_language(),
         content_country: s.content_country(),
         content_language: s.content_language(),
@@ -106,6 +115,7 @@ fn build_queue_snapshot(ctrl: &AppController) -> QueueSnapshotDto {
         can_next: q.can_next(),
         can_previous: q.can_previous(),
         source_title: q.source_title.clone(),
+        has_continuation: q.continuation.is_some(),
     }
 }
 
@@ -361,7 +371,8 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeLoadE
             .rt
             .block_on(eng.ctrl.youtube.explore())
             .map_err(|e| e.to_string())?;
-        Ok(JniEnvelope::ok(page))
+        let filtered = filter_browse_page(page, &eng.ctrl.content_filter_config());
+        Ok(JniEnvelope::ok(filtered))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }
@@ -377,7 +388,8 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeLoadC
             .rt
             .block_on(eng.ctrl.youtube.charts())
             .map_err(|e| e.to_string())?;
-        Ok(JniEnvelope::ok(page))
+        let filtered = filter_browse_page(page, &eng.ctrl.content_filter_config());
+        Ok(JniEnvelope::ok(filtered))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }
@@ -405,7 +417,8 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeBrows
                 .block_on(eng.ctrl.youtube.browse(&id, parms.as_deref()))
                 .map_err(|e| e.to_string())?
         };
-        Ok(JniEnvelope::ok(page))
+        let filtered = filter_browse_page(page, &eng.ctrl.content_filter_config());
+        Ok(JniEnvelope::ok(filtered))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }
@@ -493,7 +506,8 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeSearc
             .rt
             .block_on(eng.ctrl.youtube.search_summary(&q))
             .map_err(|e| e.to_string())?;
-        Ok(JniEnvelope::ok(summary))
+        let filtered = filter_search_summary(summary, &eng.ctrl.content_filter_config());
+        Ok(JniEnvelope::ok(filtered))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }
@@ -527,7 +541,8 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeSearc
                 .block_on(eng.ctrl.youtube.search_filtered(&query_str, parsed))
                 .map_err(|e| e.to_string())?
         };
-        Ok(JniEnvelope::ok(page))
+        let filtered = filter_browse_page(page, &eng.ctrl.content_filter_config());
+        Ok(JniEnvelope::ok(filtered))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }
@@ -551,13 +566,17 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeSearc
             .into_iter()
             .map(|h| h.query)
             .collect();
-        let (queries, items) = if q.trim().is_empty() {
+        let (queries, mut items) = if q.trim().is_empty() {
             (Vec::new(), Vec::new())
         } else {
             eng.rt
                 .block_on(eng.ctrl.youtube.search_suggestions(&q))
                 .unwrap_or_default()
         };
+        if !items.is_empty() {
+            let cfg = eng.ctrl.content_filter_config();
+            items.retain(|it| !is_item_blocked(it, &cfg));
+        }
         Ok(JniEnvelope::ok(SuggestionsDto {
             queries,
             items,
@@ -602,16 +621,26 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeResol
         let resolved = eng
             .rt
             .block_on(ctrl.resolve_playback_source(&song, want_video != 0))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| metrolist_innertube::error::sanitize_error_urls(&e.to_string()))?;
 
+        // Delay background cache download so ExoPlayer gets full initial bandwidth for fast start.
         if let Some((url, headers, ext)) = resolved.cache_download_url.clone() {
             let bg_ctrl = Arc::clone(&ctrl);
             let bg_song = song.clone();
             let bg_mime = resolved.mime_type.clone();
             eng.rt.spawn(async move {
-                let _ = bg_ctrl
-                    .fetch_and_cache_stream(&bg_song, &url, &headers, &ext, bg_mime.as_deref())
-                    .await;
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                let still_playing = bg_ctrl
+                    .queue
+                    .lock()
+                    .ok()
+                    .and_then(|q| q.current().map(|e| e.song.id == bg_song.id))
+                    .unwrap_or(false);
+                if still_playing {
+                    let _ = bg_ctrl
+                        .fetch_and_cache_stream(&bg_song, &url, &headers, &ext, bg_mime.as_deref())
+                        .await;
+                }
             });
         }
 
@@ -670,31 +699,161 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeResol
                 prefetched,
                 ext_hint,
             } => {
-                // Materialize SABR into cache directory when a track exclusively serves SABR.
+                // Stream SABR through a local loopback HTTP proxy so ExoPlayer starts immediately
+                // instead of blocking on downloading the entire track upfront.
+                let ext = ext_hint.unwrap_or_else(|| "webm".to_string());
+                let mime_hdr = resolved
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "audio/webm".to_string());
+                let listener = eng
+                    .rt
+                    .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                    .map_err(|e| e.to_string())?;
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
                 let mut src = metrolist_media::stream_source::SabrMediaSource::new(
                     *bootstrap,
                     prefetched.map(|b| *b),
                 )
                 .map_err(|e| e.to_string())?;
-                use std::io::Read;
-                let mut buf = Vec::new();
-                src.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                let ext = ext_hint.unwrap_or_else(|| "webm".to_string());
-                let cached = ctrl
-                    .song_cache
-                    .store_bytes(
-                        &song,
-                        &buf,
-                        &ext,
-                        resolved.mime_type.as_deref(),
-                        ctrl.settings.max_song_cache_mb(),
-                    )
-                    .map_err(|e| e.to_string())?;
+
+                let bg_ctrl = Arc::clone(&ctrl);
+                let bg_song = song.clone();
+                let bg_ext = ext.clone();
+                let bg_mime = resolved.mime_type.clone();
+                let shared_buf = Arc::new(tokio::sync::RwLock::new((Vec::<u8>::new(), false)));
+                let notify = Arc::new(tokio::sync::Notify::new());
+
+                let prod_buf = Arc::clone(&shared_buf);
+                let prod_notify = Arc::clone(&notify);
+                eng.rt.spawn_blocking(move || {
+                    use std::io::Read;
+                    let mut chunk = vec![0u8; 32 * 1024];
+                    loop {
+                        match src.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                {
+                                    let mut guard = prod_buf.blocking_write();
+                                    guard.0.extend_from_slice(&chunk[..n]);
+                                }
+                                prod_notify.notify_waiters();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let full = {
+                        let mut guard = prod_buf.blocking_write();
+                        guard.1 = true;
+                        guard.0.clone()
+                    };
+                    prod_notify.notify_waiters();
+                    if !full.is_empty() {
+                        let _ = bg_ctrl.song_cache.store_bytes(
+                            &bg_song,
+                            &full,
+                            &bg_ext,
+                            bg_mime.as_deref(),
+                            bg_ctrl.settings.max_song_cache_mb(),
+                        );
+                    }
+                });
+
+                eng.rt.spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    loop {
+                        let accept_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            listener.accept(),
+                        )
+                        .await;
+                        let Ok(Ok((mut socket, _))) = accept_res else {
+                            break;
+                        };
+                        let conn_buf = Arc::clone(&shared_buf);
+                        let conn_notify = Arc::clone(&notify);
+                        let conn_mime = mime_hdr.clone();
+                        tokio::spawn(async move {
+                            let mut req_buf = [0u8; 4096];
+                            let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                            let is_head = req_str.starts_with("HEAD ");
+                            let range_start = req_str
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| {
+                                    let val = l.split(':').nth(1)?.trim();
+                                    let bytes_spec = val.strip_prefix("bytes=")?;
+                                    let start_str = bytes_spec.split('-').next()?.trim();
+                                    start_str.parse::<usize>().ok()
+                                });
+
+                            let mut offset = range_start.unwrap_or(0);
+                            if is_head {
+                                let (len, done) = {
+                                    let g = conn_buf.read().await;
+                                    (g.0.len(), g.1)
+                                };
+                                let hdr = if done {
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: {conn_mime}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                    )
+                                } else {
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: {conn_mime}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                    )
+                                };
+                                let _ = socket.write_all(hdr.as_bytes()).await;
+                                return;
+                            }
+
+                            let header = if range_start.is_some() {
+                                format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {conn_mime}\r\nAccept-Ranges: bytes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {conn_mime}\r\nAccept-Ranges: bytes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                )
+                            };
+                            if socket.write_all(header.as_bytes()).await.is_err() {
+                                return;
+                            }
+
+                            loop {
+                                let (slice, done) = {
+                                    let g = conn_buf.read().await;
+                                    if offset < g.0.len() {
+                                        (Some(g.0[offset..].to_vec()), g.1)
+                                    } else {
+                                        (None, g.1)
+                                    }
+                                };
+                                if let Some(part) = slice {
+                                    offset += part.len();
+                                    let size_line = format!("{:x}\r\n", part.len());
+                                    if socket.write_all(size_line.as_bytes()).await.is_err()
+                                        || socket.write_all(&part).await.is_err()
+                                        || socket.write_all(b"\r\n").await.is_err()
+                                    {
+                                        return;
+                                    }
+                                } else if done {
+                                    break;
+                                } else {
+                                    conn_notify.notified().await;
+                                }
+                            }
+                            let _ = socket.write_all(b"0\r\n\r\n").await;
+                        });
+                    }
+                });
+
                 StreamSourceDto {
                     song_id: resolved.spec.id,
-                    uri: format!("file://{}", cached.to_string_lossy()),
+                    uri: format!("http://127.0.0.1:{port}/sabr.{ext}"),
                     headers: Vec::new(),
-                    is_local_file: true,
+                    is_local_file: false,
                     is_hls: false,
                     mime_type: resolved.mime_type,
                     video_url: resolved.video_url,
@@ -923,7 +1082,7 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeDownl
         let path = eng
             .rt
             .block_on(eng.ctrl.download_song(&song))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| metrolist_innertube::error::sanitize_error_urls(&e.to_string()))?;
         Ok(JniEnvelope::ok(serde_json::json!({
             "songId": song.id,
             "path": path.to_string_lossy(),
@@ -1025,6 +1184,91 @@ pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeQueue
         }
         let _ = eng.ctrl.save_queue();
         Ok(JniEnvelope::ok(build_queue_snapshot(&eng.ctrl)))
+    })();
+    return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeStartRadio<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    song_json: JString<'local>,
+) -> JString<'local> {
+    let res = (|| -> Result<String, String> {
+        let raw = get_string(&mut env, song_json)?;
+        let song: SongItem = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let eng = engine()?;
+        eng.rt
+            .block_on(eng.ctrl.start_radio_for_song(&song))
+            .map_err(|e| e.to_string())?;
+        Ok(JniEnvelope::ok(build_queue_snapshot(&eng.ctrl)))
+    })();
+    return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeLoadRadioContinuation<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> JString<'local> {
+    let res = (|| -> Result<String, String> {
+        let eng = engine()?;
+        eng.rt
+            .block_on(eng.ctrl.load_radio_continuation())
+            .map_err(|e| e.to_string())?;
+        Ok(JniEnvelope::ok(build_queue_snapshot(&eng.ctrl)))
+    })();
+    return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativePreloadNext<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    song_json: JString<'local>,
+) -> JString<'local> {
+    let res = (|| -> Result<String, String> {
+        let raw = get_string(&mut env, song_json)?;
+        let song: SongItem = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let eng = engine()?;
+        let ctrl = Arc::clone(&eng.ctrl);
+        eng.rt.spawn(async move {
+            ctrl.preload_next_song(&song).await;
+        });
+        Ok(JniEnvelope::ok(true))
+    })();
+    return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_kavesh_metrowave_bridge_NativeEngine_nativeSaveOnboarding<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    country: JString<'local>,
+    genres: JString<'local>,
+    seeds_json: JString<'local>,
+    completed: jboolean,
+) -> JString<'local> {
+    let country_str = opt_string(&mut env, country).unwrap_or_else(|| "US".into());
+    let genres_str = opt_string(&mut env, genres).unwrap_or_default();
+    let seeds_str = opt_string(&mut env, seeds_json).unwrap_or_default();
+    let res = (|| -> Result<String, String> {
+        let eng = engine()?;
+        let s = &eng.ctrl.settings;
+        if !country_str.trim().is_empty() {
+            s.set_string("contentCountry", country_str.trim());
+        }
+        s.set_string(PREFERRED_GENRES, genres_str.trim());
+        s.set_string(FAVORITE_SEEDS_JSON, seeds_str.trim());
+        s.set_bool(ONBOARDING_COMPLETED, completed != 0);
+        s.set_string("lastHomePageJson", "");
+        let _ = s.flush();
+        eng.ctrl.sync_settings_to_innertube_and_player();
+        Ok(JniEnvelope::ok(build_settings_snapshot(&eng.ctrl)))
     })();
     return_jstring(&mut env, res.unwrap_or_else(JniEnvelope::<()>::err))
 }

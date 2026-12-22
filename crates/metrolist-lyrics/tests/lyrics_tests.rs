@@ -109,6 +109,35 @@ fn ttml_parser_extracts_songwriters_song_parts_and_blocks_xxe() {
     assert_eq!(doc.song_parts[0].name, "Chorus");
     assert_eq!(doc.lines[0].text, "Hello World");
 
+    let inter_span_ttml = r#"
+    <tt xmlns="http://www.w3.org/ns/ttml">
+        <body>
+            <div>
+                <p begin="1.000" end="4.000">
+                    <span begin="1.000" end="1.500">Sun</span><span begin="1.500" end="2.000">shine</span> <span begin="2.100" end="3.500">bright</span>
+                </p>
+            </div>
+        </body>
+    </tt>
+    "#;
+    let inter_mlx = parse_ttml_to_mlx(
+        inter_span_ttml,
+        None,
+        None,
+        "BetterLyrics",
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let inter_doc = MlxParser::parse(&inter_mlx);
+    assert_eq!(inter_doc.lines[0].text, "Sunshine bright");
+    let words = inter_doc.lines[0].words.as_ref().unwrap();
+    assert_eq!(words.len(), 3);
+    assert!(!words[0].has_trailing_space);
+    assert!(words[1].has_trailing_space);
+
     assert!(
         parse_ttml_to_mlx(
             "<!DOCTYPE foo><tt/>",

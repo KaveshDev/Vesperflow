@@ -20,7 +20,9 @@ use metrolist_db::models::{
 };
 use metrolist_innertube::extractor::StreamResolver;
 use metrolist_innertube::models::{
-    AudioQuality, ContentHints, HomePageData, SongItem, StreamTransport, YouTubeLocale,
+    AudioQuality, BrowsePageData, Chip, ContentHints, HomePageData, HomeSection,
+    MUSIC_VIDEO_TYPE_ATV, MUSIC_VIDEO_TYPE_OMV, SearchFilter, SearchSummaryPage, SongItem,
+    StreamTransport, YTItem, YouTubeLocale,
 };
 use metrolist_innertube::{
     BotGuardJsRuntime, InnerTubeClient, PAGE_BOUND_TOKEN_ORIGIN_URL, PAGE_BOUND_TOKEN_SCRIPT,
@@ -43,7 +45,8 @@ use metrolist_media::shazam::{RecognitionResult, ShazamRecognitionClient};
 use metrolist_media::sponsorblock::SponsorBlockClient;
 use metrolist_settings::keys::{
     APP_LANGUAGE, AUDIO_BOOST_DB, DEVTOOLS_PLAYBACK_CLIENT, EQUALIZER_CURRENT_PROFILE_JSON,
-    EQUALIZER_ENABLED, LISTEN_BRAINZ_API_URL, PREFER_WORD_SYNCED_LYRICS,
+    EQUALIZER_ENABLED, FAVORITE_SEEDS_JSON, LISTEN_BRAINZ_API_URL, PREFER_WORD_SYNCED_LYRICS,
+    PREFERRED_GENRES,
 };
 use metrolist_settings::{
     AppPaths, Localizer, LyricsProvider, MusicVideoQuality, PlaylistSortType, SettingsStore,
@@ -52,7 +55,10 @@ use metrolist_win::smtc::{SmtcMetadataUpdate, SmtcPlaybackUpdate};
 
 use crate::cache::{DownloadManager, DownloadStatus, ImageCacheManager, SongCacheManager};
 use crate::error::Result;
-use crate::filter::{ContentFilterConfig, filter_home_sections};
+use crate::filter::{
+    ContentFilterConfig, filter_browse_page, filter_home_sections, filter_search_summary,
+    is_item_blocked,
+};
 use crate::palette::extract_seed_color_from_image_bytes;
 use crate::queue::{MusicQueue, SleepTimer};
 
@@ -64,6 +70,7 @@ pub struct ResolvedStreamSource {
     pub video_url: Option<String>,
     pub mime_type: Option<String>,
     pub cache_download_url: Option<CacheDownloadSpec>,
+    pub client_id: Option<String>,
 }
 
 /// Core shared application engine orchestrating DB, YouTube Music, pure-Rust audio, lyrics, caching, and sync.
@@ -248,6 +255,11 @@ impl AppController {
         ContentFilterConfig::from_settings(&self.settings)
     }
 
+    pub fn set_locale(&self, country: &str, language: &str) {
+        let locale = YouTubeLocale::resolve(country, language);
+        self.youtube.inner_tube().set_locale(locale);
+    }
+
     pub fn user_playlist_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         if let Ok(list) = self
@@ -265,8 +277,9 @@ impl AppController {
         ids
     }
 
-    /// Loads Desktop Home discovery feed, excluding `FEmusic_library*` / `MPLA*` / blocked items,
-    /// persisting offline snapshot, and returning cached data when offline.
+    /// Loads Home discovery feed, excluding `FEmusic_library*` / `MPLA*` / blocked items,
+    /// building tailored shelves & vibe chips from onboarding preferences when set (with
+    /// `__discover_all__` opt-in for unfiltered YouTube Home), and caching offline snapshot.
     pub async fn load_home(
         &self,
         continuation: Option<&str>,
@@ -276,9 +289,79 @@ impl AppController {
         let user_pls = self.user_playlist_ids();
         let signed_in = !self.settings.inner_tube_cookie().trim().is_empty();
 
-        match self.youtube.home(continuation, params).await {
+        let discover_all = params == Some("__discover_all__");
+        let vibe_param = params.and_then(|p| p.strip_prefix("__vibe__:"));
+        let yt_params = if discover_all || vibe_param.is_some() {
+            None
+        } else {
+            params
+        };
+
+        let genres_raw = self.settings.get_string(PREFERRED_GENRES, "");
+        let seeds_raw = self.settings.get_string(FAVORITE_SEEDS_JSON, "");
+        let genres: Vec<String> = genres_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let seeds: Vec<serde_json::Value> = serde_json::from_str(&seeds_raw).unwrap_or_default();
+        let has_prefs = !genres.is_empty() || !seeds.is_empty();
+
+        let wants_tailored =
+            continuation.is_none() && (vibe_param.is_some() || (params.is_none() && has_prefs));
+
+        let home_fut = async {
+            if wants_tailored && vibe_param.is_some() {
+                Ok(HomePageData::default())
+            } else {
+                self.youtube.home(continuation, yt_params).await
+            }
+        };
+        let tailored_fut = async {
+            if !wants_tailored {
+                return Vec::new();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                self.build_tailored_home_sections(&genres, &seeds, vibe_param),
+            )
+            .await
+            .unwrap_or_default()
+        };
+
+        let (home_res, tailored_sections) = tokio::join!(home_fut, tailored_fut);
+
+        match home_res {
             Ok(mut page) => {
+                let hide_raw_untailored = continuation.is_none()
+                    && !discover_all
+                    && has_prefs
+                    && !tailored_sections.is_empty();
+
+                if hide_raw_untailored {
+                    page.sections = tailored_sections;
+                    page.continuation = None;
+                } else if !tailored_sections.is_empty() {
+                    let mut combined = tailored_sections;
+                    combined.extend(page.sections);
+                    page.sections = combined;
+                }
+
                 page.sections = filter_home_sections(page.sections, &cfg, &user_pls, signed_in);
+
+                if continuation.is_none() {
+                    if has_prefs || discover_all || vibe_param.is_some() {
+                        page.chips = build_personalized_chips(&genres, &page.chips);
+                    }
+                    if cfg.hide_podcasts {
+                        page.chips.retain(|c| {
+                            let low = c.title.trim().to_ascii_lowercase();
+                            !low.contains("podcast") && low != "episodes"
+                        });
+                    }
+                }
+
                 if continuation.is_none()
                     && params.is_none()
                     && let Ok(serialized) = serde_json::to_string(&page)
@@ -289,6 +372,17 @@ impl AppController {
                 Ok(page)
             }
             Err(err) => {
+                if !tailored_sections.is_empty() {
+                    let sections =
+                        filter_home_sections(tailored_sections, &cfg, &user_pls, signed_in);
+                    if !sections.is_empty() {
+                        return Ok(HomePageData {
+                            chips: build_personalized_chips(&genres, &[]),
+                            sections,
+                            continuation: None,
+                        });
+                    }
+                }
                 if continuation.is_none() && params.is_none() {
                     let cached = self.settings.get_string("lastHomePageJson", "");
                     if !cached.is_empty()
@@ -296,12 +390,487 @@ impl AppController {
                     {
                         page.sections =
                             filter_home_sections(page.sections, &cfg, &user_pls, signed_in);
+                        if has_prefs {
+                            page.chips = build_personalized_chips(&genres, &page.chips);
+                        }
                         return Ok(page);
                     }
                 }
                 Err(err.into())
             }
         }
+    }
+
+    async fn fetch_seed_recommendations(
+        &self,
+        seed: &serde_json::Value,
+        exclude_seed: bool,
+    ) -> (String, Vec<YTItem>) {
+        let (id, title, kind) = if let Some(s) = seed.as_str() {
+            ("", s.trim().to_string(), "")
+        } else {
+            let id = seed.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = seed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let kind = seed.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            (id, title, kind)
+        };
+        let is_artist = kind == "artist" || id.starts_with("UC");
+
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        if !is_artist
+            && !id.is_empty()
+            && let Ok((songs, _)) = self
+                .youtube
+                .next_up(Some(id), Some(&format!("RDAMVM{id}")), None, None)
+                .await
+        {
+            for s in songs {
+                if exclude_seed && s.id == id {
+                    continue;
+                }
+                if seen.insert(s.id.clone()) {
+                    items.push(YTItem::Song(s));
+                }
+                if items.len() >= 12 {
+                    break;
+                }
+            }
+        }
+
+        if is_artist
+            && !id.is_empty()
+            && let Ok((_, _, page)) = self.youtube.artist(id).await
+        {
+            for item in page.sections.into_iter().flat_map(|s| s.items) {
+                if matches!(item, YTItem::Song(_)) && seen.insert(item.id().to_string()) {
+                    items.push(item);
+                    if items.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if items.is_empty()
+            && !title.is_empty()
+            && let Ok(page) = self
+                .youtube
+                .search_filtered(&title, SearchFilter::Song)
+                .await
+        {
+            for item in page.sections.into_iter().flat_map(|s| s.items).take(12) {
+                if exclude_seed && !id.is_empty() && item.id() == id {
+                    continue;
+                }
+                if seen.insert(item.id().to_string()) {
+                    items.push(item);
+                }
+            }
+        }
+
+        (title, items)
+    }
+
+    async fn build_tailored_home_sections(
+        &self,
+        genres: &[String],
+        seeds: &[serde_json::Value],
+        vibe_filter: Option<&str>,
+    ) -> Vec<HomeSection> {
+        let mut sections = Vec::new();
+
+        if let Some(vibe) = vibe_filter {
+            let q_mix = format!("{vibe} music");
+            let q_hits = format!("{vibe} hits");
+            let (mix_res, hits_res, pl_res) = tokio::join!(
+                self.youtube.search_filtered(&q_mix, SearchFilter::Song),
+                self.youtube.search_filtered(&q_hits, SearchFilter::Song),
+                self.youtube
+                    .search_filtered(vibe, SearchFilter::CommunityPlaylist),
+            );
+            let mut seen = HashSet::new();
+            if let Ok(page) = mix_res {
+                let items: Vec<YTItem> = page
+                    .sections
+                    .into_iter()
+                    .flat_map(|s| s.items)
+                    .filter(|i| seen.insert(i.id().to_string()))
+                    .take(16)
+                    .collect();
+                if !items.is_empty() {
+                    sections.push(HomeSection {
+                        title: format!("{vibe} Mix"),
+                        browse_id: None,
+                        params: None,
+                        items,
+                    });
+                }
+            }
+            if let Ok(page) = hits_res {
+                let items: Vec<YTItem> = page
+                    .sections
+                    .into_iter()
+                    .flat_map(|s| s.items)
+                    .filter(|i| seen.insert(i.id().to_string()))
+                    .take(14)
+                    .collect();
+                if !items.is_empty() {
+                    sections.push(HomeSection {
+                        title: format!("{vibe} Essentials"),
+                        browse_id: None,
+                        params: None,
+                        items,
+                    });
+                }
+            }
+            if let Ok(page) = pl_res {
+                let items: Vec<YTItem> = page
+                    .sections
+                    .into_iter()
+                    .flat_map(|s| s.items)
+                    .filter(|i| seen.insert(i.id().to_string()))
+                    .take(10)
+                    .collect();
+                if !items.is_empty() {
+                    sections.push(HomeSection {
+                        title: format!("{vibe} Playlists"),
+                        browse_id: None,
+                        params: None,
+                        items,
+                    });
+                }
+            }
+            return sections;
+        }
+
+        // Default tailored Home: fetch seed recommendations & genre mixes concurrently.
+        let seed0 = seeds.first();
+        let seed1 = seeds.get(1);
+        let seed2 = seeds.get(2);
+        let genre0 = genres.first().map(String::as_str);
+        let genre1 = genres.get(1).map(String::as_str);
+        let genre2 = genres.get(2).map(String::as_str);
+
+        let seed0_fut = async {
+            match seed0 {
+                Some(s) => Some(self.fetch_seed_recommendations(s, false).await),
+                None => None,
+            }
+        };
+        let seed1_fut = async {
+            match seed1 {
+                Some(s) => Some(self.fetch_seed_recommendations(s, false).await),
+                None => None,
+            }
+        };
+        let seed2_fut = async {
+            match seed2 {
+                Some(s) => Some(self.fetch_seed_recommendations(s, false).await),
+                None => None,
+            }
+        };
+        let g0_fut = async {
+            match genre0 {
+                Some(g) => Some((
+                    g.to_string(),
+                    self.youtube
+                        .search_filtered(&format!("{g} music"), SearchFilter::Song)
+                        .await,
+                )),
+                None => None,
+            }
+        };
+        let g1_fut = async {
+            match genre1 {
+                Some(g) => Some((
+                    g.to_string(),
+                    self.youtube
+                        .search_filtered(&format!("{g} music"), SearchFilter::Song)
+                        .await,
+                )),
+                None => None,
+            }
+        };
+        let g2_fut = async {
+            match genre2 {
+                Some(g) => Some((
+                    g.to_string(),
+                    self.youtube
+                        .search_filtered(&format!("{g} hits"), SearchFilter::Song)
+                        .await,
+                )),
+                None => None,
+            }
+        };
+
+        let (r_seed0, r_seed1, r_seed2, r_g0, r_g1, r_g2) =
+            tokio::join!(seed0_fut, seed1_fut, seed2_fut, g0_fut, g1_fut, g2_fut);
+
+        // 1. Quick Picks For You (blended across seeds + genres)
+        let mut quick_picks = Vec::new();
+        let mut quick_seen = HashSet::new();
+        let mut genre_results: Vec<(String, Vec<YTItem>)> = Vec::new();
+        for g_opt in [r_g0, r_g1, r_g2].into_iter().flatten() {
+            if let Ok(page) = g_opt.1 {
+                let items: Vec<YTItem> = page.sections.into_iter().flat_map(|s| s.items).collect();
+                if !items.is_empty() {
+                    genre_results.push((g_opt.0, items));
+                }
+            }
+        }
+        let seed_results: Vec<(String, Vec<YTItem>)> = [r_seed0, r_seed1, r_seed2]
+            .into_iter()
+            .flatten()
+            .filter(|(_, items)| !items.is_empty())
+            .collect();
+
+        for (_, items) in &seed_results {
+            for item in items.iter().take(5) {
+                if quick_seen.insert(item.id().to_string()) {
+                    quick_picks.push(item.clone());
+                }
+            }
+        }
+        for (_, items) in &genre_results {
+            for item in items.iter().take(4) {
+                if quick_seen.insert(item.id().to_string()) {
+                    quick_picks.push(item.clone());
+                }
+            }
+        }
+        if !quick_picks.is_empty() {
+            sections.push(HomeSection {
+                title: "Quick Picks For You".to_string(),
+                browse_id: None,
+                params: None,
+                items: quick_picks,
+            });
+        }
+
+        // 2. "Because you like <Seed>" shelves
+        for (title, items) in seed_results {
+            if title.is_empty() || items.is_empty() {
+                continue;
+            }
+            sections.push(HomeSection {
+                title: format!("Because you like {title}"),
+                browse_id: None,
+                params: None,
+                items,
+            });
+        }
+
+        // 3. "<Genre> Mix" shelves
+        for (genre, items) in genre_results {
+            let deduped: Vec<YTItem> = items.into_iter().take(14).collect();
+            if !deduped.is_empty() {
+                sections.push(HomeSection {
+                    title: format!("{genre} Mix"),
+                    browse_id: None,
+                    params: None,
+                    items: deduped,
+                });
+            }
+        }
+
+        sections
+    }
+
+    /// Builds YouTube Music Radio (`RDAMVM{videoId}`) recommendations blended with user
+    /// personalization seeds / genres without mutating the queue directly.
+    pub async fn build_radio_recommendations(
+        &self,
+        song: &SongItem,
+    ) -> (Vec<SongItem>, Option<String>) {
+        let radio_pid = format!("RDAMVM{}", song.id);
+        let (mut songs, mut cont) = self
+            .youtube
+            .next_up(Some(&song.id), Some(&radio_pid), None, None)
+            .await
+            .unwrap_or_default();
+
+        if songs.len() <= 1
+            && let Ok((alt_songs, alt_cont)) =
+                self.youtube.next_up(Some(&song.id), None, None, None).await
+            && alt_songs.len() > songs.len()
+        {
+            songs = alt_songs;
+            cont = alt_cont;
+        }
+
+        let cfg = self.content_filter_config();
+        let mut seen = HashSet::new();
+        seen.insert(song.id.clone());
+        let mut filtered: Vec<SongItem> = Vec::new();
+        for s in songs {
+            if s.is_unavailable || (cfg.hide_podcasts && s.is_podcast()) {
+                continue;
+            }
+            if is_item_blocked(&YTItem::Song(s.clone()), &cfg) {
+                continue;
+            }
+            if seen.insert(s.id.clone()) {
+                filtered.push(s);
+            }
+        }
+
+        // Blend user personalization seeds / genres into Auto-Queue so Up Next stays
+        // aligned with listener preferences while keeping RDAMVM similarity tracks first.
+        let seeds_raw = self.settings.get_string(FAVORITE_SEEDS_JSON, "");
+        let genres_raw = self.settings.get_string(PREFERRED_GENRES, "");
+        let seeds: Vec<serde_json::Value> = serde_json::from_str(&seeds_raw).unwrap_or_default();
+        let genres: Vec<String> = genres_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if (!seeds.is_empty() || !genres.is_empty()) && filtered.len() < 25 {
+            let seed_pick = seeds.first().cloned();
+            let genre_pick = genres.first().cloned();
+            let extra_fut = async {
+                let mut extras: Vec<SongItem> = Vec::new();
+                if let Some(ref seed_val) = seed_pick {
+                    let (_, items) = self.fetch_seed_recommendations(seed_val, true).await;
+                    for it in items {
+                        if let YTItem::Song(s) = it {
+                            extras.push(s);
+                        }
+                    }
+                }
+                if extras.is_empty()
+                    && let Some(g) = genre_pick
+                    && let Ok(page) = self
+                        .youtube
+                        .search_filtered(&format!("{g} music"), SearchFilter::Song)
+                        .await
+                {
+                    for sec in page.sections {
+                        for it in sec.items {
+                            if let YTItem::Song(s) = it {
+                                extras.push(s);
+                            }
+                        }
+                    }
+                }
+                extras
+            };
+            if let Ok(extras) = tokio::time::timeout(Duration::from_secs(3), extra_fut).await {
+                let mut added_personal = 0usize;
+                for s in extras {
+                    if added_personal >= 6 {
+                        break;
+                    }
+                    if s.is_unavailable
+                        || (cfg.hide_podcasts && s.is_podcast())
+                        || is_item_blocked(&YTItem::Song(s.clone()), &cfg)
+                    {
+                        continue;
+                    }
+                    if seen.insert(s.id.clone()) {
+                        filtered.push(s);
+                        added_personal += 1;
+                    }
+                }
+            }
+        }
+
+        (filtered, cont)
+    }
+
+    /// Starts YouTube Music Radio (`RDAMVM{videoId}`) for the given song and appends
+    /// mood-matched recommendations plus user personalization seed tracks to the active queue.
+    pub async fn start_radio_for_song(&self, song: &SongItem) -> Result<usize> {
+        let radio_pid = format!("RDAMVM{}", song.id);
+        let (filtered, cont) = self.build_radio_recommendations(song).await;
+        let added = filtered.len();
+        {
+            let mut q = self.queue.lock().expect("queue lock");
+            if q.current().map(|e| e.song.id.as_str()) != Some(song.id.as_str()) {
+                return Ok(0);
+            }
+            q.playlist_id = Some(radio_pid);
+            q.append_recommendations(filtered, cont);
+        }
+        let _ = self.save_queue();
+        Ok(added)
+    }
+
+    /// Searches `Songs` and `Videos` concurrently, boosting Official Music Videos (`OMV`)
+    /// into song results while filtering non-music noise (news, debates, podcasts, episodes).
+    pub async fn search_songs_with_omv(&self, query: &str) -> Result<BrowsePageData> {
+        let cfg = self.content_filter_config();
+        let (song_res, video_res) = tokio::join!(
+            self.youtube.search_filtered(query, SearchFilter::Song),
+            self.youtube.search_filtered(query, SearchFilter::Video),
+        );
+        let mut page = song_res?;
+        if let Ok(vid_page) = video_res {
+            merge_omv_into_song_page(&mut page, vid_page, query, &cfg);
+        }
+        Ok(filter_browse_page(page, &cfg))
+    }
+
+    /// Searches `All` (`search_summary`) and enriches `"Songs"` with Official Music Videos (`OMV`)
+    /// so famous tracks indexed as `OMV` appear directly under Songs/All without switching tabs.
+    pub async fn search_summary_with_omv(&self, query: &str) -> Result<SearchSummaryPage> {
+        let cfg = self.content_filter_config();
+        let (summary_res, song_res, video_res) = tokio::join!(
+            self.youtube.search_summary(query),
+            self.youtube.search_filtered(query, SearchFilter::Song),
+            self.youtube.search_filtered(query, SearchFilter::Video),
+        );
+        let mut summary = summary_res?;
+        let mut omv_candidates = Vec::new();
+        if let Ok(sp) = song_res {
+            for sec in sp.sections {
+                for it in sec.items {
+                    if let YTItem::Song(s) = it {
+                        omv_candidates.push(s);
+                    }
+                }
+            }
+        }
+        if let Ok(vp) = video_res {
+            for sec in vp.sections {
+                for it in sec.items {
+                    if let YTItem::Song(s) = it
+                        && is_music_video_candidate(&s)
+                    {
+                        omv_candidates.push(s);
+                    }
+                }
+            }
+        }
+        enrich_summary_songs(&mut summary, omv_candidates, query, &cfg);
+        Ok(filter_search_summary(summary, &cfg))
+    }
+
+    /// Loads the next page of radio recommendations using the queue's continuation token.
+    pub async fn load_radio_continuation(&self) -> Result<usize> {
+        let cont = {
+            let q = self.queue.lock().expect("queue lock");
+            q.continuation.clone()
+        };
+        let Some(tok) = cont else {
+            return Ok(0);
+        };
+        let (songs, next_cont) = self.youtube.next_up(None, None, None, Some(&tok)).await?;
+        let added = songs.len();
+        {
+            let mut q = self.queue.lock().expect("queue lock");
+            q.append_recommendations(songs, next_cont);
+        }
+        let _ = self.save_queue();
+        Ok(added)
     }
 
     pub async fn resolve_playback_source(
@@ -327,6 +896,7 @@ impl AppController {
                 video_url: None,
                 mime_type: None,
                 cache_download_url: None,
+                client_id: None,
             });
         }
 
@@ -343,6 +913,7 @@ impl AppController {
                 video_url: None,
                 mime_type: None,
                 cache_download_url: None,
+                client_id: None,
             });
         }
 
@@ -359,6 +930,7 @@ impl AppController {
                 video_url: None,
                 mime_type: cached.mime_type,
                 cache_download_url: None,
+                client_id: None,
             });
         }
 
@@ -406,11 +978,10 @@ impl AppController {
         };
         let _ = self.db.with_conn(|conn| upsert_format(conn, &fmt_entity));
 
-        let headers = vec![
-            ("User-Agent".into(), extracted.user_agent.clone()),
-            ("Origin".into(), "https://music.youtube.com".into()),
-            ("Referer".into(), "https://music.youtube.com/".into()),
-        ];
+        let headers = metrolist_innertube::stream_headers_for_client(
+            &extracted.client_name,
+            &extracted.user_agent,
+        );
 
         let ext_hint = if extracted.format.mime_type.contains("webm")
             || extracted.format.mime_type.contains("opus")
@@ -517,7 +1088,22 @@ impl AppController {
             video_url,
             mime_type: Some(extracted.format.mime_type),
             cache_download_url: cache_info,
+            client_id: Some(extracted.client_id),
         })
+    }
+
+    pub fn mark_stream_client_failed(&self, client_id: &str) {
+        self.youtube
+            .stream_resolver()
+            .health()
+            .record_failure(client_id, Some(403));
+    }
+
+    pub fn mark_stream_client_succeeded(&self, client_id: &str) {
+        self.youtube
+            .stream_resolver()
+            .health()
+            .record_success(client_id);
     }
 
     pub fn desired_video_max_height(&self) -> i32 {
@@ -538,6 +1124,110 @@ impl AppController {
                 .fetch_and_cache_stream(song, &url, &headers, &ext, resolved.mime_type.as_deref())
                 .await;
         }
+    }
+
+    async fn download_http_chunked(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        content_length: Option<u64>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        const CHUNK: u64 = 1024 * 1024;
+        const MAX_BYTES: u64 = 96 * 1024 * 1024;
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        let mut total = content_length;
+
+        loop {
+            if offset >= MAX_BYTES {
+                return Err("File exceeds download size limit (96 MB)".to_string());
+            }
+            let end = match total {
+                Some(t) if t > 0 => (offset + CHUNK - 1).min(t - 1),
+                _ => offset + CHUNK - 1,
+            };
+            let range_val = format!("bytes={offset}-{end}");
+            let mut last_err = String::new();
+            let mut got_chunk: Option<(u16, Option<u64>, Vec<u8>)> = None;
+
+            for _attempt in 0..3 {
+                let mut req = self.http.get(url).header("Range", &range_val);
+                for (k, v) in headers {
+                    if !k.eq_ignore_ascii_case("range") {
+                        req = req.header(k, v);
+                    }
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if status == 416 && !out.is_empty() {
+                            return Ok(out);
+                        }
+                        if !resp.status().is_success() {
+                            last_err = format!("Download HTTP {status}");
+                            if status == 403 || status == 404 {
+                                return Err(last_err);
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        let parsed_total = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.rsplit('/').next())
+                            .and_then(|n| n.parse::<u64>().ok());
+                        match resp.bytes().await {
+                            Ok(b) => {
+                                got_chunk = Some((status, parsed_total, b.to_vec()));
+                                break;
+                            }
+                            Err(e) => {
+                                last_err =
+                                    metrolist_innertube::error::sanitize_error_urls(&e.to_string());
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = metrolist_innertube::error::sanitize_error_urls(&e.to_string());
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+
+            let Some((status, parsed_total, chunk)) = got_chunk else {
+                return Err(if last_err.is_empty() {
+                    "Download failed".to_string()
+                } else {
+                    last_err
+                });
+            };
+            if let Some(t) = parsed_total {
+                total = Some(t);
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_len = chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            offset += chunk_len;
+            if status == 200 {
+                break;
+            }
+            if let Some(t) = total
+                && offset >= t
+            {
+                break;
+            }
+            if chunk_len < (end - (offset - chunk_len) + 1) && total.is_none() {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Err("Downloaded audio stream was empty".to_string());
+        }
+        Ok(out)
     }
 
     pub async fn fetch_and_cache_stream(
@@ -591,20 +1281,17 @@ impl AppController {
                 url,
                 headers,
                 ext_hint,
-                ..
+                known_size,
             } => {
-                let mut req = self.http.get(&url);
-                for (k, v) in &headers {
-                    req = req.header(k, v);
-                }
-                let resp = req.send().await?;
-                if !resp.status().is_success() {
-                    let msg = format!("Download HTTP {}", resp.status().as_u16());
-                    self.downloads
-                        .set_status(&song.id, DownloadStatus::Failed(msg.clone()));
-                    return Err(crate::error::CoreError::InvalidInput(msg));
-                }
-                let bytes = resp.bytes().await?;
+                let bytes = match self.download_http_chunked(&url, &headers, known_size).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let msg = metrolist_innertube::error::sanitize_error_urls(&e);
+                        self.downloads
+                            .set_status(&song.id, DownloadStatus::Failed(msg.clone()));
+                        return Err(crate::error::CoreError::InvalidInput(msg));
+                    }
+                };
                 let ext = ext_hint.as_deref().unwrap_or("m4a");
                 self.downloads.save_downloaded_bytes(
                     song,
@@ -779,7 +1466,7 @@ impl AppController {
         Ok(translated)
     }
 
-    pub async fn record_play_and_scrobble(&self, song: &SongItem, played_ms: i64) {
+    pub fn record_local_history(&self, song: &SongItem, played_ms: i64) {
         let _ = self.upsert_song_item(song);
         let artists_str = song
             .artists
@@ -811,10 +1498,18 @@ impl AppController {
                 0,
             )
         });
+    }
 
+    pub async fn record_play_and_scrobble(&self, song: &SongItem, played_ms: i64) {
+        self.record_local_history(song, played_ms);
+        self.scrobble_track_only(song).await;
+    }
+
+    pub async fn scrobble_track_only(&self, song: &SongItem) {
         if !self.settings.get_bool("scrobbleEnabled", false) {
             return;
         }
+        let now_ms = now_epoch_ms();
         let primary_artist = song
             .artists
             .first()
@@ -1230,5 +1925,333 @@ impl BotGuardJsRuntime for WinBotGuardRuntime {
 
     fn reset(&self) {
         self.0.reset();
+    }
+}
+
+fn build_personalized_chips(genres: &[String], yt_chips: &[Chip]) -> Vec<Chip> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for g in genres {
+        let trimmed = g.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(Chip {
+                title: trimmed.to_string(),
+                params: Some(format!("__vibe__:{trimmed}")),
+                browse_id: None,
+            });
+        }
+    }
+
+    if seen.insert("discover all".to_string()) {
+        out.push(Chip {
+            title: "Discover All".to_string(),
+            params: Some("__discover_all__".to_string()),
+            browse_id: None,
+        });
+    }
+
+    for c in yt_chips {
+        let lower = c.title.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower.contains("podcast") {
+            continue;
+        }
+        if seen.insert(lower) {
+            out.push(c.clone());
+        }
+    }
+
+    out
+}
+
+pub fn is_non_music_video_title(title: &str) -> bool {
+    let l = title.to_ascii_lowercase();
+    l.contains("podcast")
+        || l.contains("full episode")
+        || l.contains("news")
+        || l.contains("debate")
+        || l.contains("interview")
+        || l.contains("talk show")
+        || l.contains("reaction")
+        || l.contains("audiobook")
+        || l.contains("sermon")
+        || l.contains("ram leela")
+        || l.contains("ramleela")
+}
+
+fn is_music_video_candidate(song: &SongItem) -> bool {
+    if song.is_podcast() || is_non_music_video_title(&song.title) {
+        return false;
+    }
+    if song.duration.is_some_and(|d| d > 15 * 60) {
+        return false;
+    }
+    let mv_type = song.music_video_type.as_deref();
+    matches!(
+        mv_type,
+        Some(MUSIC_VIDEO_TYPE_ATV) | Some(MUSIC_VIDEO_TYPE_OMV) | None
+    ) || song.title.to_ascii_lowercase().contains("official")
+}
+
+fn song_search_score(song: &SongItem, query_lower: &str) -> i32 {
+    let title_lower = song.title.to_ascii_lowercase();
+    let mut score = 0i32;
+    if title_lower == query_lower {
+        score += 100;
+    } else if title_lower.starts_with(query_lower) {
+        score += 65;
+    } else if title_lower.contains(query_lower) {
+        score += 40;
+    }
+    if song
+        .artists
+        .iter()
+        .any(|a| query_lower.contains(&a.name.to_ascii_lowercase()))
+    {
+        score += 30;
+    }
+    match song.music_video_type.as_deref() {
+        Some(MUSIC_VIDEO_TYPE_ATV) => score += 25,
+        Some(MUSIC_VIDEO_TYPE_OMV) => score += 22,
+        _ => {}
+    }
+    if song.album.is_some() {
+        score += 5;
+    }
+    score
+}
+
+pub fn merge_omv_into_song_page(
+    song_page: &mut BrowsePageData,
+    video_page: BrowsePageData,
+    query: &str,
+    cfg: &ContentFilterConfig,
+) {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut combined: Vec<SongItem> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for sec in &song_page.sections {
+        for it in &sec.items {
+            if let YTItem::Song(s) = it
+                && !is_non_music_video_title(&s.title)
+                && !is_item_blocked(&YTItem::Song(s.clone()), cfg)
+                && seen.insert(s.id.clone())
+            {
+                combined.push(s.clone());
+            }
+        }
+    }
+
+    for sec in video_page.sections {
+        for it in sec.items {
+            if let YTItem::Song(s) = it
+                && is_music_video_candidate(&s)
+                && !is_item_blocked(&YTItem::Song(s.clone()), cfg)
+                && seen.insert(s.id.clone())
+            {
+                combined.push(s);
+            }
+        }
+    }
+
+    if !q_lower.is_empty() {
+        combined.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
+    }
+
+    if let Some(first_sec) = song_page.sections.first_mut() {
+        first_sec.items = combined.into_iter().map(YTItem::Song).collect();
+    } else if !combined.is_empty() {
+        song_page.sections.push(HomeSection {
+            title: "Songs".to_string(),
+            browse_id: None,
+            params: None,
+            items: combined.into_iter().map(YTItem::Song).collect(),
+        });
+    }
+}
+
+pub fn enrich_summary_songs(
+    summary: &mut SearchSummaryPage,
+    candidates: Vec<SongItem>,
+    query: &str,
+    cfg: &ContentFilterConfig,
+) {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut existing_songs: Vec<SongItem> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for grp in &summary.summaries {
+        if grp.title.eq_ignore_ascii_case("Songs") {
+            for it in &grp.items {
+                if let YTItem::Song(s) = it
+                    && seen.insert(s.id.clone())
+                {
+                    existing_songs.push(s.clone());
+                }
+            }
+        }
+    }
+
+    let mut ranked_candidates: Vec<SongItem> = candidates
+        .into_iter()
+        .filter(|s| {
+            !is_non_music_video_title(&s.title) && !is_item_blocked(&YTItem::Song(s.clone()), cfg)
+        })
+        .collect();
+    if !q_lower.is_empty() {
+        ranked_candidates.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
+    }
+
+    for cand in ranked_candidates.into_iter().take(12) {
+        if seen.insert(cand.id.clone()) {
+            existing_songs.push(cand);
+        }
+    }
+
+    if !q_lower.is_empty() {
+        existing_songs.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
+    }
+    existing_songs.truncate(12);
+
+    if existing_songs.is_empty() {
+        return;
+    }
+
+    let song_items: Vec<YTItem> = existing_songs.into_iter().map(YTItem::Song).collect();
+    if let Some(grp) = summary
+        .summaries
+        .iter_mut()
+        .find(|g| g.title.eq_ignore_ascii_case("Songs"))
+    {
+        grp.items = song_items;
+    } else {
+        let insert_idx = usize::from(summary.summaries.first().is_some_and(|g| g.is_top_result));
+        summary.summaries.insert(
+            insert_idx,
+            metrolist_innertube::models::SearchSummary {
+                title: "Songs".to_string(),
+                items: song_items,
+                is_top_result: false,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personalized_chips_prepend_user_vibes_and_discover_all() {
+        let genres = vec!["Phonk".to_string(), "Lo-fi".to_string()];
+        let yt = vec![
+            Chip {
+                title: "Podcasts".to_string(),
+                params: Some("pod".to_string()),
+                browse_id: None,
+            },
+            Chip {
+                title: "Chill".to_string(),
+                params: Some("chill_p".to_string()),
+                browse_id: None,
+            },
+            Chip {
+                title: "Lo-fi".to_string(),
+                params: Some("yt_lofi".to_string()),
+                browse_id: None,
+            },
+        ];
+        let chips = build_personalized_chips(&genres, &yt);
+        assert_eq!(chips[0].title, "Phonk");
+        assert_eq!(chips[0].params.as_deref(), Some("__vibe__:Phonk"));
+        assert_eq!(chips[1].title, "Lo-fi");
+        assert_eq!(chips[2].title, "Discover All");
+        assert_eq!(chips[2].params.as_deref(), Some("__discover_all__"));
+        assert_eq!(chips.len(), 4);
+        assert_eq!(chips[3].title, "Chill");
+    }
+
+    fn make_test_song(id: &str, title: &str, mv_type: Option<&str>, dur: Option<i64>) -> SongItem {
+        SongItem {
+            id: id.into(),
+            title: title.into(),
+            custom_title: None,
+            custom_artist: None,
+            thumbnail: None,
+            artists: vec![],
+            album: None,
+            duration: dur,
+            is_explicit: false,
+            playlist_set_video_id: None,
+            endpoint_params: None,
+            library_add_token: None,
+            library_remove_token: None,
+            music_video_type: mv_type.map(str::to_string),
+            explicitness: None,
+            is_unavailable: false,
+            is_uploaded: false,
+            is_local: false,
+            year: None,
+            upload_entity_id: None,
+            play_count_text: None,
+            is_new: false,
+            podcast_id: None,
+        }
+    }
+
+    #[test]
+    fn merge_omv_boosts_official_video_and_filters_non_music() {
+        let mut song_page = BrowsePageData {
+            title: None,
+            sections: vec![HomeSection {
+                title: "Songs".into(),
+                browse_id: None,
+                params: None,
+                items: vec![YTItem::Song(make_test_song(
+                    "cover1",
+                    "Blinding Lights (Acoustic Cover)",
+                    Some(MUSIC_VIDEO_TYPE_ATV),
+                    Some(180),
+                ))],
+            }],
+            continuation: None,
+        };
+        let video_page = BrowsePageData {
+            title: None,
+            sections: vec![HomeSection {
+                title: "Videos".into(),
+                browse_id: None,
+                params: None,
+                items: vec![
+                    YTItem::Song(make_test_song(
+                        "omv1",
+                        "Blinding Lights",
+                        Some(MUSIC_VIDEO_TYPE_OMV),
+                        Some(200),
+                    )),
+                    YTItem::Song(make_test_song(
+                        "news1",
+                        "Blinding Lights News Debate Podcast",
+                        Some(metrolist_innertube::models::MUSIC_VIDEO_TYPE_UGC),
+                        Some(1200),
+                    )),
+                ],
+            }],
+            continuation: None,
+        };
+        let cfg = ContentFilterConfig {
+            hide_podcasts: true,
+            ..Default::default()
+        };
+        merge_omv_into_song_page(&mut song_page, video_page, "blinding lights", &cfg);
+        let items = &song_page.sections[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id(), "omv1");
+        assert_eq!(items[1].id(), "cover1");
     }
 }

@@ -12,6 +12,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
@@ -43,6 +44,12 @@ class MetrowavePlaybackService : MediaSessionService() {
 
         @Volatile
         var onSessionSkipPrevious: (() -> Unit)? = null
+
+        @Volatile
+        var onMediaItemTransitionCallback: ((String?) -> Unit)? = null
+
+        @Volatile
+        var onPlaybackErrorCallback: ((String) -> Unit)? = null
     }
 
     private var player: ExoPlayer? = null
@@ -67,9 +74,9 @@ class MetrowavePlaybackService : MediaSessionService() {
             .setReadTimeoutMs(20_000)
         httpFactory = http
 
-        // Conservative ExoPlayer buffer limits minimize RAM while remaining stutter-free.
+        // Fast-start ExoPlayer buffer limits minimize startup latency while remaining stutter-free.
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(10_000, 30_000, 1_500, 3_000)
+            .setBufferDurationsMs(10_000, 30_000, 400, 1_000)
             .setTargetBufferBytes(8 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -105,6 +112,19 @@ class MetrowavePlaybackService : MediaSessionService() {
                 if (playbackState == Player.STATE_ENDED) {
                     onTrackCompletedCallback?.invoke()
                 }
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    onMediaItemTransitionCallback?.invoke(mediaItem?.mediaId)
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val raw = error.localizedMessage ?: error.errorCodeName
+                val clean = raw.replace(Regex("""https?://\S{80,}"""), "[stream URL]")
+                    .take(140)
+                onPlaybackErrorCallback?.invoke(clean)
             }
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -175,6 +195,43 @@ class MetrowavePlaybackService : MediaSessionService() {
         exo.setMediaItem(mediaItem)
         exo.prepare()
         exo.playWhenReady = autoplay
+    }
+
+    /** Pre-queues the resolved next track inside ExoPlayer for gapless background auto-advance. */
+    @OptIn(UnstableApi::class)
+    fun queueNextResolvedSource(song: SongItem, source: StreamSourceDto) {
+        val exo = player ?: return
+        val curIdx = exo.currentMediaItemIndex
+        // Avoid duplicating if this exact song is already queued next.
+        if (curIdx + 1 < exo.mediaItemCount && exo.getMediaItemAt(curIdx + 1).mediaId == song.id) {
+            return
+        }
+        val hdrMap = mutableMapOf<String, String>()
+        for (pair in source.headers) {
+            if (pair.size >= 2) hdrMap[pair[0]] = pair[1]
+        }
+        if (hdrMap.isNotEmpty()) {
+            httpFactory?.setDefaultRequestProperties(hdrMap)
+        }
+        val meta = MediaMetadata.Builder()
+            .setTitle(song.displayTitle())
+            .setArtist(song.displayArtists())
+            .setAlbumTitle(song.album?.name)
+            .setArtworkUri(song.thumbnail?.let(Uri::parse))
+            .build()
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(song.id)
+            .setUri(Uri.parse(source.uri))
+            .setMediaMetadata(meta)
+            .apply {
+                if (source.isHls) setMimeType("application/x-mpegURL")
+            }
+            .build()
+        // Drop any stale queued-ahead tracks and append the current next song.
+        while (exo.mediaItemCount > curIdx + 1) {
+            exo.removeMediaItem(exo.mediaItemCount - 1)
+        }
+        exo.addMediaItem(mediaItem)
     }
 
     fun getExoPlayer(): ExoPlayer? = player

@@ -1,8 +1,13 @@
 package com.kavesh.metrowave.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,10 +20,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -45,6 +52,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -285,6 +294,8 @@ fun HistoryScreen(
                 song = row.song,
                 isPlaying = row.songId == activeSongId,
                 isLiked = state.likedIds.contains(row.songId),
+                isDownloaded = state.libraryData.downloadedSongs.any { it.item.id == row.songId },
+                isDownloading = state.downloadingIds.contains(row.songId),
                 onClick = { vm.playSongList(historySongs, idx, "History") },
                 onToggleLike = { vm.toggleLike(row.song) },
                 onEnqueueNext = { vm.enqueueNext(listOf(row.song)) },
@@ -420,6 +431,9 @@ fun DownloadsScreen(state: MetrowaveUiState, vm: MetrowaveViewModel) {
                     )
                     Text(ds.item.displayArtists(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                IconButton(onClick = { vm.exportDownloadedSong(ds.item) }) {
+                    Icon(Icons.Default.FileUpload, contentDescription = "Export to Music folder")
+                }
                 IconButton(onClick = { vm.deleteDownload(ds.item.id) }) {
                     Icon(Icons.Default.Delete, contentDescription = "Remove download")
                 }
@@ -526,27 +540,45 @@ fun SettingsScreen(
     onOpenLogin: () -> Unit,
 ) {
     val s = state.settings
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, 110.dp),
+        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 120.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "set_hdr") {
-            Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    if (selectedCategory == null) "Settings" else selectedCategory!!,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selectedCategory != null) {
+                    TextButton(onClick = { selectedCategory = null }) {
+                        Text("All")
+                    }
+                }
+            }
         }
         item(key = "set_acc") {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             if (s.signedIn) (s.accountName ?: "YouTube Music Account") else "Not signed in",
                             style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            if (s.signedIn) (s.accountChannelHandle ?: s.accountEmail ?: "Authenticated") else "Sign in for personalized recommendations & likes",
+                            if (s.signedIn) (s.accountChannelHandle ?: s.accountEmail ?: "Authenticated") else "Sign in for personalized library & likes",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -559,79 +591,198 @@ fun SettingsScreen(
                 }
             }
         }
-        item(key = "set_theme") {
-            SettingSection("Appearance") {
-                Text("Theme Mode", style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0 to "Light", 1 to "Dark", 2 to "Auto", 3 to "Pure Black").forEach { (ord, label) ->
+        if (selectedCategory == null) {
+            item(key = "set_quick_cats") {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("Appearance", "Player & Audio", "Lyrics", "Content & Privacy", "Storage").forEach { cat ->
                         FilterChip(
-                            selected = s.themeMode == ord,
-                            onClick = { vm.updateSetting("themeMode", "i32", ord.toString()) },
-                            label = { Text(label) },
+                            selected = selectedCategory == cat,
+                            onClick = { selectedCategory = cat },
+                            label = { Text(cat) },
                         )
                     }
                 }
-                SettingSwitch("Dynamic artwork palette", s.dynamicTheme) {
-                    vm.updateSetting("dynamicTheme", "bool", it.toString())
-                }
-                SettingSwitch("AMOLED pure black", s.pureBlack) {
-                    vm.updateSetting("autoPureBlack", "bool", it.toString())
-                }
             }
         }
-        item(key = "set_audio") {
-            SettingSection("Audio & Playback") {
-                Text("Audio Quality", style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0 to "Auto", 1 to "Low", 2 to "High").forEach { (q, lbl) ->
-                        FilterChip(
-                            selected = s.audioQuality == q,
-                            onClick = { vm.updateSetting("audioQuality", "i32", q.toString()) },
-                            label = { Text(lbl) },
-                        )
+        if (selectedCategory == null || selectedCategory == "Appearance") {
+            item(key = "set_theme") {
+                @OptIn(ExperimentalLayoutApi::class)
+                SettingSection("Appearance & Themes") {
+                    Text("Theme Preset", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val currentPreset = when {
+                        s.themePreset == "dark_slate" && s.themeMode == 1 -> "dark_slate"
+                        s.themeMode == 3 || s.pureBlack -> "amoled"
+                        s.themeMode == 0 -> "light"
+                        s.themeMode == 2 -> "system"
+                        else -> "dark_slate"
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "amoled" to "AMOLED Black",
+                            "dark_slate" to "Dark Slate",
+                            "light" to "Light",
+                            "system" to "System",
+                        ).forEach { (preset, label) ->
+                            FilterChip(
+                                selected = currentPreset == preset,
+                                onClick = { vm.selectThemePreset(preset) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    SettingSwitch("Pure Black in dark mode", s.pureBlack) {
+                        vm.updateSetting("autoPureBlack", "bool", it.toString())
+                    }
+                    SettingSwitch("Album-art dynamic colors (player & theme)", s.dynamicTheme) {
+                        vm.updateSetting("dynamicTheme", "bool", it.toString())
+                    }
+                    SettingSwitch("Material You (Android 12+ system colors)", s.materialYouEnabled) {
+                        vm.toggleMaterialYou(it)
+                    }
+                    Text("Accent Color Presets", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val accents = listOf(
+                        0x4285F4 to "Blue",
+                        0xE53935 to "Crimson",
+                        0x2E7D32 to "Emerald",
+                        0xEF6C00 to "Amber",
+                        0x8E24AA to "Violet",
+                        0xD81B60 to "Rose",
+                        0x00897B to "Teal",
+                        0xE8B5A0 to "Warm Peach",
+                        0x7986CB to "Indigo",
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        accents.forEach { (rgb, _) ->
+                            val selected = !s.materialYouEnabled && (s.selectedThemeColor and 0x00FFFFFF) == rgb
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF000000 or rgb.toLong()))
+                                    .border(
+                                        width = if (selected) 3.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable { vm.selectAccentColor(rgb) },
+                            )
+                        }
+                    }
+                    Text("Palette Style", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            0 to "Tonal Spot",
+                            1 to "Vibrant",
+                            2 to "Expressive",
+                            3 to "Rainbow",
+                            4 to "Fruit Salad",
+                            5 to "Monochrome",
+                            6 to "Neutral",
+                            7 to "Content",
+                        ).forEach { (ord, label) ->
+                            FilterChip(
+                                selected = s.themePaletteStyle == ord,
+                                onClick = { vm.updateSetting("themePaletteStyle", "i32", ord.toString()) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { vm.openOnboarding() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Redo Music Preferences Wizard")
                     }
                 }
-                SettingSwitch("Audio normalization", s.audioNormalization) {
-                    vm.updateSetting("audioNormalization", "bool", it.toString())
-                }
-                SettingSwitch("Skip silence", s.skipSilence) {
-                    vm.updateSetting("skipSilence", "bool", it.toString())
-                }
-                SettingSwitch("Hardware Equalizer / Boost", s.equalizerEnabled) {
-                    vm.updateSetting("equalizerEnabled", "bool", it.toString())
-                }
-                Text("Audio Boost: +${"%.1f".format(s.audioBoostDb)} dB", style = MaterialTheme.typography.bodySmall)
-                Slider(
-                    value = s.audioBoostDb,
-                    onValueChange = { vm.updateSetting("audioBoostDb", "f32", it.toString()) },
-                    valueRange = 0f..10f,
-                )
             }
         }
-        item(key = "set_lyrics_privacy") {
-            SettingSection("Lyrics & Privacy") {
-                SettingSwitch("Romanize lyrics automatically", s.lyricsRomanize) {
-                    vm.updateSetting("lyricsRomanize", "bool", it.toString())
-                }
-                SettingSwitch("Prefer word-synced lyrics", s.preferWordSyncedLyrics) {
-                    vm.updateSetting("preferWordSyncedLyrics", "bool", it.toString())
-                }
-                SettingSwitch("SponsorBlock podcast skipping", s.sponsorBlockEnabled) {
-                    vm.updateSetting("sponsorBlockEnabled", "bool", it.toString())
-                }
-                SettingSwitch("Hide recent searches", s.hideRecentSearches) {
-                    vm.updateSetting("hideRecentSearches", "bool", it.toString())
-                }
-            }
-        }
-        item(key = "set_maint") {
-            SettingSection("Storage & Maintenance") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = { vm.runMaintenance("clearSongCache") }) {
-                        Text("Clear song cache")
+        if (selectedCategory == null || selectedCategory == "Player & Audio") {
+            item(key = "set_audio") {
+                SettingSection("Player & Audio") {
+                    Text("Audio Quality", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0 to "Auto", 1 to "Low", 2 to "High").forEach { (q, lbl) ->
+                            FilterChip(
+                                selected = s.audioQuality == q,
+                                onClick = { vm.updateSetting("audioQuality", "i32", q.toString()) },
+                                label = { Text(lbl) },
+                            )
+                        }
                     }
-                    OutlinedButton(onClick = { vm.runMaintenance("clearHistory") }) {
-                        Text("Clear history")
+                    SettingSwitch("Audio normalization", s.audioNormalization) {
+                        vm.updateSetting("audioNormalization", "bool", it.toString())
+                    }
+                    SettingSwitch("Skip silence", s.skipSilence) {
+                        vm.updateSetting("skipSilence", "bool", it.toString())
+                    }
+                    SettingSwitch("Hardware Equalizer / Boost", s.equalizerEnabled) {
+                        vm.updateSetting("equalizerEnabled", "bool", it.toString())
+                    }
+                    Text("Audio Boost: +${"%.1f".format(s.audioBoostDb)} dB", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = s.audioBoostDb,
+                        onValueChange = { vm.updateSetting("audioBoostDb", "f32", it.toString()) },
+                        valueRange = 0f..10f,
+                    )
+                }
+            }
+        }
+        if (selectedCategory == null || selectedCategory == "Lyrics") {
+            item(key = "set_lyrics") {
+                SettingSection("Lyrics & Sync") {
+                    SettingSwitch("Prefer word-synced lyrics", s.preferWordSyncedLyrics) {
+                        vm.updateSetting("preferWordSyncedLyrics", "bool", it.toString())
+                    }
+                    SettingSwitch("Romanize lyrics automatically", s.lyricsRomanize) {
+                        vm.updateSetting("lyricsRomanize", "bool", it.toString())
+                    }
+                }
+            }
+        }
+        if (selectedCategory == null || selectedCategory == "Content & Privacy") {
+            item(key = "set_content") {
+                SettingSection("Content & Privacy") {
+                    Text(
+                        text = "Country: ${s.contentCountry.ifBlank { "US" }}" +
+                            if (s.preferredGenres.isNotBlank()) " • Vibes: ${s.preferredGenres}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingSwitch("Hide podcasts & news episodes", s.hidePodcasts) {
+                        vm.updateSetting("hidePodcasts", "bool", it.toString())
+                    }
+                    SettingSwitch("SponsorBlock segment skipping", s.sponsorBlockEnabled) {
+                        vm.updateSetting("sponsorBlockEnabled", "bool", it.toString())
+                    }
+                    SettingSwitch("Hide recent searches", s.hideRecentSearches) {
+                        vm.updateSetting("hideRecentSearches", "bool", it.toString())
+                    }
+                }
+            }
+        }
+        if (selectedCategory == null || selectedCategory == "Storage") {
+            item(key = "set_maint") {
+                SettingSection("Storage & Maintenance") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { vm.runMaintenance("clearSongCache") }) {
+                            Text("Clear song cache")
+                        }
+                        OutlinedButton(onClick = { vm.runMaintenance("clearHistory") }) {
+                            Text("Clear history")
+                        }
                     }
                 }
             }
@@ -641,10 +792,13 @@ fun SettingsScreen(
 
 @Composable
 private fun SettingSection(title: String, content: @Composable () -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             content()

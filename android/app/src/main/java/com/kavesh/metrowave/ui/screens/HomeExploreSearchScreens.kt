@@ -1,5 +1,6 @@
 package com.kavesh.metrowave.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,11 +37,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,12 +95,12 @@ fun HomeScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(page.chips, key = { "${it.title}_${it.params}" }) { chip ->
+                    itemsIndexed(page.chips, key = { idx, c -> "${idx}_${c.title}_${c.params}" }) { _, chip ->
                         val selected = state.selectedHomeChip == chip.title
                         FilterChip(
                             selected = selected,
                             onClick = {
-                                if (selected) vm.loadHome(null, null, "")
+                                if (selected) vm.loadHome(null, null, null)
                                 else vm.loadHome(null, chip.params, chip.title)
                             },
                             label = { Text(chip.title) },
@@ -125,10 +130,10 @@ fun HomeScreen(
         }
 
         if (page != null) {
-            items(
+            itemsIndexed(
                 items = page.sections,
-                key = { "${it.title}_${it.browseId}_${it.items.size}" },
-            ) { sec ->
+                key = { idx, sec -> "${idx}_${sec.title}_${sec.browseId}" },
+            ) { _, sec ->
                 val sectionSongs = sec.items.filterIsInstance<YTItem.Song>().map { it.toSongItem() }
                 MediaCarouselSection(
                     title = sec.title,
@@ -204,22 +209,37 @@ fun BrowseSectionListScreen(
             }
         }
         if (page != null) {
-            items(page.sections, key = { "${it.title}_${it.items.size}" }) { sec ->
+            itemsIndexed(
+                items = page.sections,
+                key = { idx, sec -> "${idx}_${sec.title}_${sec.browseId}" },
+            ) { _, sec ->
+                val browseItems = sec.items.filterIsInstance<YTItem.Browse>()
                 val songs = sec.items.filterIsInstance<YTItem.Song>().map { it.toSongItem() }
-                if (songs.size == sec.items.size && songs.isNotEmpty() && sec.items.size <= 16) {
+                if (browseItems.isNotEmpty() && browseItems.size == sec.items.size) {
+                    BrowseGenreGridSection(
+                        title = sec.title,
+                        items = browseItems,
+                        onItemClick = { vm.openItem(it) },
+                        onMoreClick = sec.browseId?.let { bid ->
+                            { vm.navigate(NavDest.Browse(bid, sec.title, sec.params)) }
+                        },
+                    )
+                } else if (songs.size == sec.items.size && songs.isNotEmpty() && sec.items.size <= 16) {
                     Column {
-                        Text(
-                            text = sec.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
-                        songs.forEachIndexed { idx, song ->
+                        if (sec.title.isNotBlank()) {
+                            Text(
+                                text = sec.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                        songs.forEach { song ->
                             SongRow(
                                 song = song,
                                 isPlaying = song.id == activeSongId,
                                 isLiked = false,
-                                onClick = { vm.playSongList(songs, idx, sec.title) },
+                                onClick = { vm.playSongWithRadio(song, sec.title) },
                                 onToggleLike = { vm.toggleLike(song) },
                                 onEnqueueNext = { vm.enqueueNext(listOf(song)) },
                                 onEnqueueEnd = { vm.enqueueEnd(listOf(song)) },
@@ -259,17 +279,19 @@ fun SearchScreen(
     onAddToPlaylist: (SongItem) -> Unit,
 ) {
     val activeSongId = vm.currentSong()?.id
-    val filters = listOf<Pair<String?, String>>(
-        null to "All",
-        "songs" to "Songs",
-        "videos" to "Videos",
-        "albums" to "Albums",
-        "artists" to "Artists",
-        "featured_playlist" to "Featured Playlists",
-        "playlists" to "Playlists",
-        "podcasts" to "Podcasts",
-        "episodes" to "Episodes",
-    )
+    val filters = buildList<Pair<String?, String>> {
+        add(null to "All")
+        add("songs" to "Songs")
+        add("videos" to "Videos")
+        add("albums" to "Albums")
+        add("artists" to "Artists")
+        add("featured_playlist" to "Featured Playlists")
+        add("playlists" to "Playlists")
+        if (!state.settings.hidePodcasts) {
+            add("podcasts" to "Podcasts")
+            add("episodes" to "Episodes")
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         OutlinedTextField(
@@ -350,8 +372,8 @@ fun SearchScreen(
                     }
                 }
             } else if (state.searchFiltered != null) {
-                state.searchFiltered.sections.forEach { sec ->
-                    item(key = "sf_hdr_${sec.title}") {
+                state.searchFiltered.sections.forEachIndexed { secIdx, sec ->
+                    item(key = "sf_hdr_${secIdx}_${sec.title}") {
                         Text(
                             text = sec.title,
                             style = MaterialTheme.typography.titleMedium,
@@ -360,7 +382,7 @@ fun SearchScreen(
                         )
                     }
                     val songs = sec.items.filterIsInstance<YTItem.Song>().map { it.toSongItem() }
-                    itemsIndexed(sec.items, key = { i, it -> "${it.itemId}_$i" }) { _, it ->
+                    itemsIndexed(sec.items, key = { i, it -> "sf_${secIdx}_${i}_${it.itemId}" }) { _, it ->
                         SearchYTItemRow(
                             item = it,
                             isPlaying = it.itemId == activeSongId,
@@ -381,8 +403,8 @@ fun SearchScreen(
                         )
                     }
                 }
-                state.searchSummary.summaries.forEach { group ->
-                    item(key = "ss_${group.title}") {
+                state.searchSummary.summaries.forEachIndexed { grpIdx, group ->
+                    item(key = "ss_${grpIdx}_${group.title}") {
                         Text(
                             text = group.title,
                             style = MaterialTheme.typography.titleMedium,
@@ -391,7 +413,7 @@ fun SearchScreen(
                         )
                     }
                     val songs = group.items.filterIsInstance<YTItem.Song>().map { it.toSongItem() }
-                    itemsIndexed(group.items, key = { i, it -> "${group.title}_${it.itemId}_$i" }) { _, it ->
+                    itemsIndexed(group.items, key = { i, it -> "ss_${grpIdx}_${i}_${it.itemId}" }) { _, it ->
                         SearchYTItemRow(
                             item = it,
                             isPlaying = it.itemId == activeSongId,
@@ -521,6 +543,7 @@ fun SongCollectionDetailScreen(
                 song = song,
                 isPlaying = song.id == activeSongId,
                 isLiked = state.likedIds.contains(song.id),
+                isDownloaded = state.libraryData.downloadedSongs.any { it.item.id == song.id },
                 isDownloading = state.downloadingIds.contains(song.id),
                 onClick = { vm.playSongList(songs, idx, title) },
                 onToggleLike = { vm.toggleLike(song) },
@@ -529,6 +552,133 @@ fun SongCollectionDetailScreen(
                 onToggleLibrary = { vm.toggleLibrary(song) },
                 onDownload = { vm.downloadSong(song) },
                 onAddToPlaylist = { onAddToPlaylist(song) },
+            )
+        }
+    }
+}
+
+private val GenreFallbackPalette = listOf(
+    Color(0xFFE53935),
+    Color(0xFFD81B60),
+    Color(0xFF8E24AA),
+    Color(0xFF5E35B1),
+    Color(0xFF3949AB),
+    Color(0xFF1E88E5),
+    Color(0xFF00897B),
+    Color(0xFF43A047),
+    Color(0xFFFB8C00),
+    Color(0xFFF4511E),
+)
+
+@Composable
+private fun BrowseGenreGridSection(
+    title: String,
+    items: List<YTItem.Browse>,
+    onItemClick: (YTItem.Browse) -> Unit,
+    onMoreClick: (() -> Unit)?,
+) {
+    val rows = items.chunked(2)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+    ) {
+        if (title.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (onMoreClick != null) {
+                    TextButton(onClick = onMoreClick) { Text("More") }
+                }
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            rows.forEachIndexed { rowIdx, pair ->
+                val isFirstRow = rowIdx == 0
+                val isLastRow = rowIdx == rows.lastIndex
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    pair.forEachIndexed { colIdx, item ->
+                        val isLeft = colIdx == 0
+                        val isRight = colIdx == pair.lastIndex && pair.size == 2
+                        val shape = RoundedCornerShape(
+                            topStart = if (isFirstRow && isLeft) 12.dp else 5.dp,
+                            topEnd = if (isFirstRow && isRight) 12.dp else if (isFirstRow && pair.size == 1) 12.dp else 5.dp,
+                            bottomStart = if (isLastRow && isLeft) 12.dp else 5.dp,
+                            bottomEnd = if (isLastRow && isRight) 12.dp else if (isLastRow && pair.size == 1) 12.dp else 5.dp,
+                        )
+                        GenrePillCard(
+                            item = item,
+                            shape = shape,
+                            onClick = { onItemClick(item) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenrePillCard(
+    item: YTItem.Browse,
+    shape: RoundedCornerShape,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val stripeColor = item.stripeColor?.takeIf { it != 0L }?.let { raw ->
+        Color(raw.toInt())
+    } ?: GenreFallbackPalette[(item.title.hashCode() and 0x7FFFFFFF) % GenreFallbackPalette.size]
+
+    Surface(
+        modifier = modifier
+            .height(52.dp)
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(6.dp)
+                    .fillMaxHeight()
+                    .background(stripeColor),
+            )
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp),
             )
         }
     }

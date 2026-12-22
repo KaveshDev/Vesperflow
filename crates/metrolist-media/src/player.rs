@@ -692,6 +692,15 @@ fn audio_worker_loop(
                     }
                     incoming = None;
                     crossfade_started_at = None;
+                    if output.is_none() {
+                        output = open_wasapi_output(
+                            preferred_device.as_deref(),
+                            Arc::clone(&ring),
+                            Arc::clone(&device_lost),
+                            Arc::clone(&played_frames),
+                        )
+                        .ok();
+                    }
                     match open_decoder_for_spec(&spec) {
                         Ok(mut dec) => {
                             if spec.start_position_ms > 0 {
@@ -724,11 +733,20 @@ fn audio_worker_loop(
                                 t.is_playing = autoplay;
                                 t.is_completed = false;
                                 t.error = None;
+                            } else {
+                                primary = None;
+                                let mut t = tel_shared.lock().expect("tel");
+                                t.track_id = Some(spec.id);
+                                t.is_playing = false;
+                                t.error = Some(format!(
+                                    "Unsupported audio sample rate conversion ({in_rate} Hz -> {out_rate} Hz)"
+                                ));
                             }
                         }
                         Err(e) => {
                             primary = None;
                             let mut t = tel_shared.lock().expect("tel");
+                            t.track_id = Some(spec.id);
                             t.error = Some(e.to_string());
                             t.is_playing = false;
                         }

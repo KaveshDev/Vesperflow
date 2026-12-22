@@ -112,7 +112,7 @@ fn wrap_with_modals_and_toast<'a>(
             ModalOverlay::ShortcutsHelp => integrations_modals::view_shortcuts_modal(state, c),
             ModalOverlay::LogsViewer => integrations_modals::view_logs_modal(state, c),
             ModalOverlay::CrashRecovery => integrations_modals::view_crash_modal(state, c),
-            ModalOverlay::Onboarding => integrations_modals::view_onboarding_modal(state, c),
+            ModalOverlay::Onboarding => super::onboarding::view_onboarding(state, c),
             ModalOverlay::MetadataEditor {
                 original_title,
                 original_artist,

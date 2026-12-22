@@ -2,8 +2,8 @@
 ; Build with: iscc installer\metrowave.iss
 
 #define MyAppName "Metrowave"
-#define MyAppDisplayName "Metrowave v0.2.0"
-#define MyAppVersion "0.2.0"
+#define MyAppDisplayName "Metrowave v3.0.0"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "Kavesh"
 #define MyAppURL "https://github.com/KaveshDev/Metrowave"
 #define MyAppExeName "metrowave.exe"
@@ -16,7 +16,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={localappdata}\Programs\Metrowave v0.2.0
+DefaultDirName={localappdata}\Programs\Metrowave v3.0.0
 DefaultGroupName={#MyAppDisplayName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

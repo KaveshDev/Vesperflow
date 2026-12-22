@@ -4,6 +4,7 @@ pub mod integrations_modals;
 pub mod library;
 pub mod lyrics_overlay;
 pub mod miniplayer;
+pub mod onboarding;
 pub mod player_fullscreen;
 pub mod settings;
 pub mod shell;

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use metrolist_innertube::models::{HomeSection, SongItem, YTItem};
+use metrolist_innertube::models::{
+    BrowsePageData, HomeSection, SearchSummaryPage, SongItem, YTItem,
+};
 use metrolist_settings::keys::{
     AI_SLOP_BLOCKLIST_CACHE, ARTIST_NAME_ALIASES_JSON, BLOCK_AI_SLOP_ARTISTS,
     HIDDEN_HOME_ITEMS_JSON,
@@ -120,7 +122,7 @@ impl ContentFilterConfig {
             explicit_only: settings.get_bool("explicitOnly", false),
             hide_video_songs: settings.get_bool("hideVideoSongs", false),
             hide_youtube_shorts: settings.get_bool("hideYouTubeShorts", false),
-            hide_podcasts: settings.get_bool("hidePodcasts", false),
+            hide_podcasts: settings.get_bool("hidePodcasts", true),
             hide_local_short_audio: settings.get_bool("hideLocalShortAudio", false),
             short_audio_min_secs: settings.get_i64("localShortAudioThresholdSeconds", 30),
             hidden_home_item_ids,
@@ -239,7 +241,35 @@ pub fn is_podcast_browse_id(browse_id: Option<&str>) -> bool {
     let Some(id) = browse_id else {
         return false;
     };
-    id.starts_with("MPSPP") || id.starts_with("MPSP") || id.contains("podcast")
+    let lower = id.to_ascii_lowercase();
+    id.starts_with("MPSPP")
+        || id.starts_with("MPSP")
+        || id.starts_with("MPED")
+        || id.starts_with("FEmusic_episode")
+        || id.starts_with("FEmusic_podcasts")
+        || lower.contains("podcast")
+        || lower.contains("episode")
+        || lower.contains("non_music")
+}
+
+pub fn is_podcast_section(section: &HomeSection) -> bool {
+    if is_podcast_browse_id(section.browse_id.as_deref()) {
+        return true;
+    }
+    let title_lower = section.title.trim().to_ascii_lowercase();
+    if title_lower.contains("podcast")
+        || title_lower == "episodes"
+        || title_lower.ends_with(" episodes")
+        || title_lower.starts_with("episodes ")
+        || title_lower == "episodes for you"
+    {
+        return true;
+    }
+    !section.items.is_empty()
+        && section
+            .items
+            .iter()
+            .all(|i| matches!(i, YTItem::Podcast(_) | YTItem::Episode(_)))
 }
 
 pub fn is_heard_in_shorts_section(section: &HomeSection) -> bool {
@@ -354,7 +384,15 @@ pub fn is_item_blocked(item: &YTItem, cfg: &ContentFilterConfig) -> bool {
             })
         }
         YTItem::Podcast(_) | YTItem::Episode(_) => cfg.hide_podcasts,
-        YTItem::Playlist(_) | YTItem::Browse(_) => false,
+        YTItem::Browse(b) => {
+            let t = b.title.trim().to_ascii_lowercase();
+            cfg.hide_podcasts
+                && (is_podcast_browse_id(Some(&b.id))
+                    || t == "podcasts"
+                    || t == "podcasts & shows"
+                    || t == "episodes")
+        }
+        YTItem::Playlist(_) => false,
     }
 }
 
@@ -397,7 +435,7 @@ pub fn filter_home_sections(
         {
             continue;
         }
-        if cfg.hide_podcasts && is_podcast_browse_id(section.browse_id.as_deref()) {
+        if cfg.hide_podcasts && is_podcast_section(&section) {
             continue;
         }
         if cfg.hide_youtube_shorts && is_heard_in_shorts_section(&section) {
@@ -569,4 +607,139 @@ pub fn merge_and_deduplicate_home_sections(
     }
 
     result
+}
+
+pub fn filter_browse_page(mut page: BrowsePageData, cfg: &ContentFilterConfig) -> BrowsePageData {
+    page.sections.retain_mut(|sec| {
+        if cfg.hide_podcasts && is_podcast_section(sec) {
+            return false;
+        }
+        sec.items.retain(|item| !is_item_blocked(item, cfg));
+        !sec.items.is_empty()
+    });
+    page
+}
+
+pub fn filter_search_summary(
+    mut page: SearchSummaryPage,
+    cfg: &ContentFilterConfig,
+) -> SearchSummaryPage {
+    page.summaries.retain_mut(|sum| {
+        let tl = sum.title.trim().to_ascii_lowercase();
+        if cfg.hide_podcasts && (tl.contains("podcast") || tl == "episodes") {
+            return false;
+        }
+        sum.items.retain(|item| !is_item_blocked(item, cfg));
+        !sum.items.is_empty()
+    });
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrolist_innertube::models::{BrowseItem, EpisodeItem};
+
+    #[test]
+    fn default_config_hides_podcasts_and_popular_episodes() {
+        let cfg = ContentFilterConfig {
+            hide_podcasts: true,
+            ..Default::default()
+        };
+        let ep = YTItem::Episode(EpisodeItem {
+            id: "ep1".into(),
+            title: "Daily News".into(),
+            thumbnail: None,
+            author: None,
+            podcast_id: None,
+            publish_date_text: None,
+            duration: None,
+            view_count_text: None,
+            description: None,
+            playlist_set_video_id: None,
+            subtitle: None,
+            duration_text: None,
+            playback_progress_percent: None,
+            playback_position_ms: None,
+            is_unavailable: false,
+        });
+        let song = YTItem::Song(SongItem {
+            id: "s1".into(),
+            title: "Track".into(),
+            custom_title: None,
+            custom_artist: None,
+            thumbnail: None,
+            artists: vec![],
+            album: None,
+            duration: None,
+            is_explicit: false,
+            playlist_set_video_id: None,
+            endpoint_params: None,
+            library_add_token: None,
+            library_remove_token: None,
+            music_video_type: None,
+            explicitness: None,
+            is_unavailable: false,
+            is_uploaded: false,
+            is_local: false,
+            year: None,
+            upload_entity_id: None,
+            play_count_text: None,
+            is_new: false,
+            podcast_id: None,
+        });
+        let page = BrowsePageData {
+            title: Some("Explore".into()),
+            sections: vec![
+                HomeSection {
+                    title: "Popular episodes".into(),
+                    browse_id: Some("FEmusic_episode".into()),
+                    params: None,
+                    items: vec![ep],
+                },
+                HomeSection {
+                    title: "New releases".into(),
+                    browse_id: Some("FEmusic_new_releases".into()),
+                    params: None,
+                    items: vec![song],
+                },
+            ],
+            continuation: None,
+        };
+        let filtered = filter_browse_page(page, &cfg);
+        assert_eq!(filtered.sections.len(), 1);
+        assert_eq!(filtered.sections[0].title, "New releases");
+    }
+
+    #[test]
+    fn hides_podcasts_browse_pill_when_enabled() {
+        let cfg = ContentFilterConfig {
+            hide_podcasts: true,
+            ..Default::default()
+        };
+        let pod_browse = YTItem::Browse(BrowseItem {
+            id: "FEmusic_podcasts".into(),
+            title: "Podcasts".into(),
+            params: None,
+            thumbnail: None,
+            stripe_color: None,
+        });
+        assert!(is_item_blocked(&pod_browse, &cfg));
+        assert!(is_podcast_browse_id(Some("FEmusic_episode")));
+        let trending_ep_sec = HomeSection {
+            title: "Trending episodes".into(),
+            browse_id: None,
+            params: None,
+            items: vec![],
+        };
+        assert!(is_podcast_section(&trending_ep_sec));
+        let shows_browse = YTItem::Browse(BrowseItem {
+            id: "FEshows".into(),
+            title: "Podcasts & shows".into(),
+            params: None,
+            thumbnail: None,
+            stripe_color: None,
+        });
+        assert!(is_item_blocked(&shows_browse, &cfg));
+    }
 }

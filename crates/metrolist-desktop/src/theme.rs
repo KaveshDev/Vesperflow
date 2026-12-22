@@ -1,6 +1,6 @@
 use iced::theme::Palette;
-use iced::widget::{button, container, scrollable, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::widget::{button, container, scrollable, text_input, toggler};
+use iced::{Background, Border, Color, Shadow, Theme};
 use metrolist_core::MaterialScheme;
 
 #[inline]
@@ -118,11 +118,7 @@ pub fn dialog_card_style(c: &MetroColors) -> container::Style {
             width: 1.0,
             radius: 20.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: Vector::new(0.0, 12.0),
-            blur_radius: 28.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(c.on_surface),
         snap: true,
     }
@@ -457,5 +453,43 @@ pub fn mix_color(a: Color, b: Color, t: f32) -> Color {
         g: a.g * inv + b.g * t,
         b: a.b * inv + b.b * t,
         a: a.a,
+    }
+}
+
+pub fn metro_toggler_style(c: MetroColors) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
+    move |_, status| {
+        let (is_toggled, is_hovered) = match status {
+            toggler::Status::Active { is_toggled } => (is_toggled, false),
+            toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+            toggler::Status::Disabled { is_toggled } => (is_toggled, false),
+        };
+        let background = if is_toggled {
+            if is_hovered {
+                mix_color(c.primary, c.on_primary, 0.14)
+            } else {
+                c.primary
+            }
+        } else if is_hovered {
+            mix_color(c.surface_container_highest, c.on_surface, 0.12)
+        } else {
+            c.surface_container_highest
+        };
+        let background_border_color = if is_toggled { c.primary } else { c.outline };
+        let foreground = if is_toggled {
+            c.on_primary
+        } else {
+            c.on_surface
+        };
+        toggler::Style {
+            background: Background::Color(background),
+            background_border_width: 1.5,
+            background_border_color,
+            foreground: Background::Color(foreground),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: Some(c.on_surface),
+            border_radius: None,
+            padding_ratio: 0.18,
+        }
     }
 }

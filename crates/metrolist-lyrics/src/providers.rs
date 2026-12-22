@@ -41,7 +41,15 @@ impl LyricsClient {
         prefer_word_synced: bool,
     ) -> Result<Option<LyricsWithProvider>> {
         if req.provider != LyricsProvider::AUTO {
-            return self.fetch_single(req, req.provider).await;
+            return match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                self.fetch_single(req, req.provider),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Ok(None),
+            };
         }
         let target_timing = if prefer_word_synced {
             LyricsTimingKind::WordSynced
@@ -49,17 +57,95 @@ impl LyricsClient {
             LyricsTimingKind::LineSynced
         };
 
+        let mut fast_providers = Vec::new();
+        let mut fallback_providers = Vec::new();
+        for &candidate in provider_order {
+            match candidate {
+                LyricsProvider::AUTO | LyricsProvider::USER | LyricsProvider::LYPRIO => continue,
+                LyricsProvider::YOUTUBE | LyricsProvider::YOUTUBESUBTITLE => {
+                    fallback_providers.push(candidate);
+                }
+                _ => fast_providers.push(candidate),
+            }
+        }
+
         let mut best: Option<LyricsWithProvider> = None;
         let mut best_timing = LyricsTimingKind::Plain;
+        let mut best_rank = usize::MAX;
 
-        for &candidate in provider_order {
-            if matches!(
-                candidate,
-                LyricsProvider::AUTO | LyricsProvider::USER | LyricsProvider::LYPRIO
-            ) {
-                continue;
+        // Query external lyrics providers concurrently with a per-provider 6s timeout
+        // so one slow/stalled provider never blocks lyrics from loading.
+        if !fast_providers.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for (rank, candidate) in fast_providers.into_iter().enumerate() {
+                let http = self.http.clone();
+                let title = req.title.to_string();
+                let artist = req.artist.to_string();
+                let duration_ms = req.duration_ms;
+                let album = req.album.map(str::to_string);
+                let video_id = req.video_id.map(str::to_string);
+                let is_video_context = req.is_video_context;
+                set.spawn(async move {
+                    let owned_req = LyricsRequest {
+                        title: &title,
+                        artist: &artist,
+                        duration_ms,
+                        album: album.as_deref(),
+                        video_id: video_id.as_deref(),
+                        provider: candidate,
+                        is_video_context,
+                    };
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        fetch_external_single(&http, &owned_req, candidate),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten();
+                    (rank, candidate, res)
+                });
             }
-            if let Ok(Some(res)) = self.fetch_single(req, candidate).await {
+
+            while let Some(joined) = set.join_next().await {
+                if let Ok((rank, candidate, Some(raw))) = joined {
+                    let doc = MlxParser::parse(&raw);
+                    if doc.lines.is_empty() {
+                        continue;
+                    }
+                    let kind = lyrics_timing_kind(&doc.lines);
+                    let wrapped = LyricsWithProvider {
+                        lyrics: raw,
+                        provider: candidate.as_str().to_string(),
+                        is_complete: true,
+                    };
+                    if best.is_none()
+                        || kind > best_timing
+                        || (kind == best_timing && rank < best_rank)
+                    {
+                        best = Some(wrapped);
+                        best_timing = kind;
+                        best_rank = rank;
+                    }
+                    if kind >= target_timing && rank == 0 {
+                        set.abort_all();
+                        return Ok(best);
+                    }
+                }
+            }
+        }
+
+        if best.is_some() && best_timing >= LyricsTimingKind::LineSynced {
+            return Ok(best);
+        }
+
+        for candidate in fallback_providers {
+            if let Ok(Ok(Some(res))) = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.fetch_single(req, candidate),
+            )
+            .await
+            {
                 let doc = MlxParser::parse(&res.lyrics);
                 if doc.lines.is_empty() {
                     continue;
@@ -84,76 +170,6 @@ impl LyricsClient {
     ) -> Result<Option<LyricsWithProvider>> {
         let name = provider.as_str();
         let raw = match provider {
-            LyricsProvider::BETTERLYRICS => {
-                fetch_better_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                )
-                .await
-            }
-            LyricsProvider::UNISON => {
-                fetch_unison_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                    req.video_id,
-                    req.is_video_context,
-                )
-                .await
-            }
-            LyricsProvider::LRCLIB => {
-                fetch_lrclib_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                )
-                .await
-            }
-            LyricsProvider::LRCRED => {
-                fetch_lrcred_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                    req.video_id,
-                )
-                .await
-            }
-            LyricsProvider::SIMPMUSIC => {
-                if let Some(vid) = req.video_id {
-                    fetch_simpmusic_lyrics(&self.http, vid, req.duration_ms).await
-                } else {
-                    Ok(None)
-                }
-            }
-            LyricsProvider::KUGOU => {
-                fetch_kugou_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                )
-                .await
-            }
-            LyricsProvider::PAXSENIX => {
-                fetch_paxsenix_lyrics(
-                    &self.http,
-                    req.title,
-                    req.artist,
-                    req.duration_ms,
-                    req.album,
-                )
-                .await
-            }
             LyricsProvider::YOUTUBE => {
                 if let (Some(it), Some(vid)) = (&self.innertube, req.video_id) {
                     fetch_youtube_music_lyrics(it, vid).await
@@ -168,7 +184,7 @@ impl LyricsClient {
                     Ok(None)
                 }
             }
-            LyricsProvider::AUTO | LyricsProvider::USER | LyricsProvider::LYPRIO => Ok(None),
+            _ => fetch_external_single(&self.http, req, provider).await,
         }?;
 
         Ok(raw.map(|lyrics| LyricsWithProvider {
@@ -176,6 +192,58 @@ impl LyricsClient {
             provider: name.to_string(),
             is_complete: true,
         }))
+    }
+}
+
+async fn fetch_external_single(
+    http: &Client,
+    req: &LyricsRequest<'_>,
+    provider: LyricsProvider,
+) -> Result<Option<String>> {
+    match provider {
+        LyricsProvider::BETTERLYRICS => {
+            fetch_better_lyrics(http, req.title, req.artist, req.duration_ms, req.album).await
+        }
+        LyricsProvider::UNISON => {
+            fetch_unison_lyrics(
+                http,
+                req.title,
+                req.artist,
+                req.duration_ms,
+                req.album,
+                req.video_id,
+                req.is_video_context,
+            )
+            .await
+        }
+        LyricsProvider::LRCLIB => {
+            fetch_lrclib_lyrics(http, req.title, req.artist, req.duration_ms, req.album).await
+        }
+        LyricsProvider::LRCRED => {
+            fetch_lrcred_lyrics(
+                http,
+                req.title,
+                req.artist,
+                req.duration_ms,
+                req.album,
+                req.video_id,
+            )
+            .await
+        }
+        LyricsProvider::SIMPMUSIC => {
+            if let Some(vid) = req.video_id {
+                fetch_simpmusic_lyrics(http, vid, req.duration_ms).await
+            } else {
+                Ok(None)
+            }
+        }
+        LyricsProvider::KUGOU => {
+            fetch_kugou_lyrics(http, req.title, req.artist, req.duration_ms, req.album).await
+        }
+        LyricsProvider::PAXSENIX => {
+            fetch_paxsenix_lyrics(http, req.title, req.artist, req.duration_ms, req.album).await
+        }
+        _ => Ok(None),
     }
 }
 
@@ -226,6 +294,26 @@ struct BetterLyricsResp {
     ttml: String,
 }
 
+fn clean_track_title(title: &str) -> String {
+    let re = Regex::new(
+        r"(?i)\s*[\(\[](?:official\s+(?:music\s+)?(?:video|audio|lyric\s*video|visualizer)|lyric\s*video|lyrics?|audio|music\s+video|4k|hd|remastered(?:\s+\d{4})?)[\)\]]",
+    );
+    let stripped = match re {
+        Ok(r) => r.replace_all(title, "").into_owned(),
+        Err(_) => title.to_string(),
+    };
+    let stripped = stripped
+        .split(" - Official")
+        .next()
+        .unwrap_or(&stripped)
+        .trim();
+    if stripped.is_empty() {
+        title.trim().to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
 pub async fn fetch_better_lyrics(
     http: &Client,
     title: &str,
@@ -233,9 +321,17 @@ pub async fn fetch_better_lyrics(
     duration_ms: Option<i64>,
     album: Option<&str>,
 ) -> Result<Option<String>> {
-    for al in [album.filter(|s| !s.trim().is_empty()), None] {
-        let mut q = vec![("s", title.to_string()), ("a", artist.to_string())];
-        if let Some(d) = duration_ms.filter(|&d| d > 0) {
+    let cleaned = clean_track_title(title);
+    let mut attempts: Vec<(&str, Option<i64>, Option<&str>)> = vec![
+        (title, duration_ms, album.filter(|s| !s.trim().is_empty())),
+        (title, duration_ms, None),
+    ];
+    if cleaned != title.trim() || duration_ms.is_some() {
+        attempts.push((cleaned.as_str(), None, None));
+    }
+    for (t_q, d_q, al) in attempts {
+        let mut q = vec![("s", t_q.to_string()), ("a", artist.to_string())];
+        if let Some(d) = d_q.filter(|&d| d > 0) {
             q.push(("d", (d / 1000).to_string()));
         }
         if let Some(al_val) = al {
@@ -262,9 +358,6 @@ pub async fn fetch_better_lyrics(
                 None,
             )
             .map(Some);
-        }
-        if al.is_none() {
-            break;
         }
     }
     Ok(None)
@@ -382,51 +475,68 @@ pub async fn fetch_lrclib_lyrics(
     duration_ms: Option<i64>,
     album: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut q = vec![("track_name", title.to_string())];
-    if !artist.is_empty() {
-        q.push(("artist_name", artist.to_string()));
+    let cleaned = clean_track_title(title);
+    let mut attempts: Vec<(&str, Option<i64>, Option<&str>, bool)> = vec![(
+        title,
+        duration_ms,
+        album.filter(|a| !a.trim().is_empty()),
+        true,
+    )];
+    if duration_ms.is_some() || cleaned != title.trim() {
+        attempts.push((cleaned.as_str(), None, None, false));
     }
-    if let Some(al) = album.filter(|a| !a.trim().is_empty()) {
-        q.push(("album_name", al.trim().to_string()));
-    }
-    if let Some(d) = duration_ms.filter(|&d| d > 0) {
-        q.push(("duration", (d / 1000).to_string()));
-    }
-    let Some(body) = get_bounded_text(http, "https://lrclib.net/api/search", &q, &[]).await? else {
-        return Ok(None);
-    };
-    let Ok(mut candidates) = serde_json::from_str::<Vec<LrcLibItem>>(&body) else {
-        return Ok(None);
-    };
-    if let Some(d) = duration_ms.filter(|&d| d > 0) {
-        let target_s = d as f32 / 1000.0;
-        candidates.retain(|c| (c.duration - target_s).abs() <= 10.0 || c.duration <= 0.0);
-        candidates.sort_by(|a, b| {
-            (a.duration - target_s)
-                .abs()
-                .total_cmp(&(b.duration - target_s).abs())
-        });
-    }
-    for cand in candidates {
-        if let Some(synced) = cand.synced_lyrics.filter(|s| !s.trim().is_empty()) {
-            return Ok(Some(lrc_to_mlx(
-                &synced,
-                Some(title),
-                Some(artist),
-                "LrcLib",
-            )));
+
+    let mut plain_fallback: Option<String> = None;
+    for (t_q, d_q, al_q, strict_dur) in attempts {
+        let mut q = vec![("track_name", t_q.to_string())];
+        if !artist.is_empty() {
+            q.push(("artist_name", artist.to_string()));
         }
-        if let Some(plain) = cand.plain_lyrics.filter(|s| !s.trim().is_empty()) {
-            let mut b = MlxBuilder::new()
-                .meta("LrcLib", false, Some(&cand.id.to_string()), None, None)
-                .song(Some(title), Some(artist), None, &[]);
-            for line in plain.lines().filter(|l| !l.trim().is_empty()) {
-                b = b.unsynced_line(line.trim());
+        if let Some(al) = al_q {
+            q.push(("album_name", al.trim().to_string()));
+        }
+        if let Some(d) = d_q.filter(|&d| d > 0) {
+            q.push(("duration", (d / 1000).to_string()));
+        }
+        let Some(body) = get_bounded_text(http, "https://lrclib.net/api/search", &q, &[]).await?
+        else {
+            continue;
+        };
+        let Ok(mut candidates) = serde_json::from_str::<Vec<LrcLibItem>>(&body) else {
+            continue;
+        };
+        if strict_dur && let Some(d) = d_q.filter(|&d| d > 0) {
+            let target_s = d as f32 / 1000.0;
+            candidates.retain(|c| (c.duration - target_s).abs() <= 10.0 || c.duration <= 0.0);
+            candidates.sort_by(|a, b| {
+                (a.duration - target_s)
+                    .abs()
+                    .total_cmp(&(b.duration - target_s).abs())
+            });
+        }
+        for cand in candidates {
+            if let Some(synced) = cand.synced_lyrics.filter(|s| !s.trim().is_empty()) {
+                return Ok(Some(lrc_to_mlx(
+                    &synced,
+                    Some(title),
+                    Some(artist),
+                    "LrcLib",
+                )));
             }
-            return Ok(Some(b.build()));
+            if plain_fallback.is_none()
+                && let Some(plain) = cand.plain_lyrics.filter(|s| !s.trim().is_empty())
+            {
+                let mut b = MlxBuilder::new()
+                    .meta("LrcLib", false, Some(&cand.id.to_string()), None, None)
+                    .song(Some(title), Some(artist), None, &[]);
+                for line in plain.lines().filter(|l| !l.trim().is_empty()) {
+                    b = b.unsynced_line(line.trim());
+                }
+                plain_fallback = Some(b.build());
+            }
         }
     }
-    Ok(None)
+    Ok(plain_fallback)
 }
 
 #[derive(Deserialize)]
@@ -701,10 +811,17 @@ pub async fn fetch_youtube_music_lyrics(
     let browse = it
         .browse(&YouTubeClient::WEB_REMIX, Some(&bid), None, None, false)
         .await?;
-    let text = browse
-        .pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/description/runs/0/text")
-        .and_then(Value::as_str);
-    let Some(plain) = text.filter(|s| !s.trim().is_empty()) else {
+    let desc_runs =
+        metrolist_innertube::parsers::find_first_object(&browse, "musicDescriptionShelfRenderer")
+            .and_then(|obj| obj.get("description"))
+            .and_then(|d| d.get("runs"))
+            .and_then(Value::as_array);
+    let plain_joined: Option<String> = desc_runs.map(|runs| {
+        runs.iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect::<String>()
+    });
+    let Some(plain) = plain_joined.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
     let mut b = MlxBuilder::new().meta("YouTube Music", false, Some(video_id), None, None);
