@@ -1,18 +1,14 @@
 <div style="display: flex; gap: 1rem; align-items: center;">
-  <img src="assets/metrowave-banner.svg" alt="Metrowave" width="100%" />
-</div>
-
-<div align="center">
-
-<h1>Metrowave</h1>
-<h3>A Material Design YouTube Music client for Android and Windows, powered by Rust</h3>
-
-<p>
-  <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/v/release/KaveshDev/Metrowave?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
-  <a href="https://github.com/KaveshDev/Metrowave"><img src="https://img.shields.io/badge/LICENSE-GPL--3.0-ea580c?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
-  <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/downloads/KaveshDev/Metrowave/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
-</p>
-
+  <img src="assets/metrowave-icon.png" alt="Metrowave app icon" width="160" height="160" />
+  <div>
+    <h1>Metrowave</h1>
+    <h3>A Material Design YouTube Music client for Android and Windows, powered by Rust</h3>
+    <p>
+      <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/v/release/KaveshDev/Metrowave?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
+      <a href="https://github.com/KaveshDev/Metrowave"><img src="https://img.shields.io/badge/LICENSE-GPL--3.0-ea580c?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
+      <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/downloads/KaveshDev/Metrowave/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
+    </p>
+  </div>
 </div>
 
 <br>
