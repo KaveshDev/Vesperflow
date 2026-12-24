@@ -54,6 +54,13 @@ impl ClientHealthTracker {
         entry.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
     }
 
+    pub fn record_po_limit_failure(&self, client_id: &str) {
+        let mut map = self.states.lock().expect("health lock");
+        let entry = map.entry(client_id.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(3);
+        entry.cooldown_until = Some(Instant::now() + Duration::from_secs(600));
+    }
+
     pub fn is_cooled_down(&self, client_id: &str) -> bool {
         self.states
             .lock()
@@ -239,6 +246,7 @@ impl StreamResolver {
         override_client_id: Option<&str>,
     ) -> Result<ExtractedStream> {
         let mut last_err = String::from("No playback client succeeded");
+        let mut attempt_errors: Vec<String> = Vec::new();
         let mut player_url: Option<String> =
             self.cached_player_url.lock().expect("url lock").clone();
         let mut sts: Option<i64> = None;
@@ -285,11 +293,23 @@ impl StreamResolver {
                     let vid = video_id.to_string();
                     let vis = session.visitor_data.clone();
                     let cookie = session.cookie.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let pair = tokio::task::spawn_blocking(move || {
                         po_tokens.mint_pair(&vid, vis.as_deref(), cookie.as_deref(), client)
                     })
                     .await
-                    .unwrap_or((None, None))
+                    .unwrap_or((None, None));
+                    if std::env::var_os("SABR_TRACE").is_some() {
+                        eprintln!(
+                            "[RESOLVE {}] po_avail={} player_po={} stream_po={} visitor={} authed={}",
+                            client.id,
+                            self.po_tokens.is_available(),
+                            pair.0.is_some(),
+                            pair.1.is_some(),
+                            session.visitor_data.is_some(),
+                            session.has_sap_cookie_auth()
+                        );
+                    }
+                    pair
                 } else {
                     (None, None)
                 };
@@ -313,14 +333,18 @@ impl StreamResolver {
                         client.use_signature_timestamp.then_some(sts).flatten(),
                         resp_player_po,
                         Some(&generate_cpn()),
-                        session.has_sap_cookie_auth(),
+                        client.login_supported && session.has_sap_cookie_auth(),
                     )
                     .await
                 {
                     Ok(v) => v,
                     Err(e) => {
                         self.health.record_failure(client.id, None);
-                        last_err = e.to_string();
+                        last_err = format!("{}: {e}", client.id);
+                        if std::env::var_os("SABR_TRACE").is_some() {
+                            eprintln!("[RESOLVE FAIL] {last_err}");
+                        }
+                        attempt_errors.push(last_err.clone());
                         continue;
                     }
                 };
@@ -341,11 +365,18 @@ impl StreamResolver {
                         parsed.playability_status.status,
                         parsed.playability_status.reason.unwrap_or_default()
                     );
+                    attempt_errors.push(last_err.clone());
+                    if std::env::var_os("SABR_TRACE").is_some() {
+                        eprintln!("[RESOLVE FAIL] {last_err}");
+                    }
                     continue;
                 }
 
                 let Some(sd) = parsed.streaming_data else {
                     last_err = format!("{}: response has no streamingData", client.id);
+                    if std::env::var_os("SABR_TRACE").is_some() {
+                        eprintln!("[RESOLVE FAIL] {last_err}");
+                    }
                     continue;
                 };
 
@@ -378,6 +409,10 @@ impl StreamResolver {
                         Ok(f) => f,
                         Err(e) => {
                             last_err = format!("Cipher error on {}: {e}", client.id);
+                            if std::env::var_os("SABR_TRACE").is_some() {
+                                eprintln!("[RESOLVE FAIL] {last_err}");
+                            }
+                            attempt_errors.push(last_err.clone());
                             continue;
                         }
                     }
@@ -406,12 +441,47 @@ impl StreamResolver {
                     Some(PoTokenBinding::VisitorData) => player_po.as_deref(),
                     _ => stream_po.as_deref().or(player_po.as_deref()),
                 };
+                let mut resolved_sabr_url = sd.server_abr_streaming_url.clone();
+                if let Some(raw_sabr) = resolved_sabr_url.take() {
+                    let has_n = raw_sabr.contains("&n=") || raw_sabr.contains("?n=");
+                    if has_n {
+                        if player_url.is_none()
+                            && let Ok((found_js, _)) = self.ensure_watch_config(video_id).await
+                        {
+                            player_url = found_js;
+                        }
+                        if let Some(ref p_url) = player_url {
+                            match self.cipher.deobfuscate_url_n(p_url, &raw_sabr).await {
+                                Ok(decoded_url) => {
+                                    if std::env::var_os("SABR_TRACE").is_some() {
+                                        eprintln!(
+                                            "[SABR N-DECODE {}] changed={}",
+                                            client.id,
+                                            decoded_url != raw_sabr
+                                        );
+                                    }
+                                    resolved_sabr_url = Some(decoded_url);
+                                }
+                                Err(e) => {
+                                    if std::env::var_os("SABR_TRACE").is_some() {
+                                        eprintln!("[SABR N-DECODE FAIL {}] {e}", client.id);
+                                    }
+                                    resolved_sabr_url = Some(raw_sabr);
+                                }
+                            }
+                        } else {
+                            resolved_sabr_url = Some(raw_sabr);
+                        }
+                    } else {
+                        resolved_sabr_url = Some(raw_sabr);
+                    }
+                }
                 let sabr_bootstrap = build_sabr_bootstrap(
                     client,
                     video_id,
                     &format,
                     &processed,
-                    sd.server_abr_streaming_url.as_deref(),
+                    resolved_sabr_url.as_deref(),
                     parsed.player_config.as_ref(),
                     parsed.video_details.as_ref(),
                     sabr_po,
@@ -438,6 +508,10 @@ impl StreamResolver {
                             Err(e) => {
                                 self.health.record_failure(client.id, Some(403));
                                 last_err = format!("{}: SABR turn 0 error: {e}", client.id);
+                                if std::env::var_os("SABR_TRACE").is_some() {
+                                    eprintln!("[RESOLVE FAIL] {last_err}");
+                                }
+                                attempt_errors.push(last_err.clone());
                                 continue;
                             }
                         }
@@ -453,13 +527,44 @@ impl StreamResolver {
                     }
                 } else if let Some(url) = format.url.clone().filter(|u| !u.is_empty()) {
                     let url = append_pot_param(url, stream_po.as_deref());
-                    if override_client_id.is_none() && !self.probe_direct_url(&url, client).await {
+                    let direct_ok = override_client_id.is_some()
+                        || self
+                            .probe_direct_url(&url, format.content_length_bytes(), client)
+                            .await;
+                    if direct_ok {
+                        StreamTransport::DirectUrl { url }
+                    } else if let Some(bootstrap) = sabr_bootstrap {
+                        let mut session = SabrStreamSession::new(bootstrap.clone());
+                        match session.fetch_next_bytes(self.innertube.http()).await {
+                            Ok(bytes) if !bytes.is_empty() => StreamTransport::Sabr {
+                                server_abr_url: bootstrap.server_abr_streaming_url.clone(),
+                                bootstrap: Box::new(bootstrap),
+                                prefetched: Some(Box::new(SabrPrefetch {
+                                    session,
+                                    initial_bytes: bytes,
+                                })),
+                            },
+                            Ok(_) => {
+                                self.health.record_failure(client.id, None);
+                                last_err =
+                                    format!("{}: SABR fallback yielded zero audio", client.id);
+                                continue;
+                            }
+                            Err(e) => {
+                                self.health.record_failure(client.id, Some(403));
+                                last_err = format!("{}: SABR fallback error: {e}", client.id);
+                                continue;
+                            }
+                        }
+                    } else {
                         self.health.record_probe_failure(client.id);
                         last_err =
                             format!("{}: direct stream URL rejected (403/unreadable)", client.id);
+                        if std::env::var_os("SABR_TRACE").is_some() {
+                            eprintln!("[RESOLVE FAIL] {last_err}");
+                        }
                         continue;
                     }
-                    StreamTransport::DirectUrl { url }
                 } else if let Some(bootstrap) = sabr_bootstrap {
                     let mut session = SabrStreamSession::new(bootstrap.clone());
                     match session.fetch_next_bytes(self.innertube.http()).await {
@@ -479,6 +584,9 @@ impl StreamResolver {
                         Err(e) => {
                             self.health.record_failure(client.id, Some(403));
                             last_err = format!("{}: SABR fallback error: {e}", client.id);
+                            if std::env::var_os("SABR_TRACE").is_some() {
+                                eprintln!("[RESOLVE FAIL] {last_err}");
+                            }
                             continue;
                         }
                     }
@@ -542,18 +650,39 @@ impl StreamResolver {
 
         Err(InnerTubeError::NoPlayableStream {
             video_id: video_id.to_string(),
-            detail: last_err,
+            detail: if attempt_errors.is_empty() {
+                last_err
+            } else {
+                attempt_errors
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            },
         })
     }
 
-    async fn probe_direct_url(&self, url: &str, client: &YouTubeClient) -> bool {
+    async fn probe_direct_url(
+        &self,
+        url: &str,
+        known_size: Option<u64>,
+        client: &YouTubeClient,
+    ) -> bool {
+        // Probe past YouTube's ~384 KB direct-URL cutoff in a single fast 4 KB request
+        // so clients that 403 mid-song are caught in ~25 ms instead of during playback.
+        let range_header = if known_size.is_none_or(|n| n > 600_000) {
+            "bytes=524288-528383"
+        } else {
+            "bytes=0-4095"
+        };
         let headers = stream_headers_for_client(client.client_name, client.user_agent);
         let mut req = self
             .innertube
             .http()
             .get(url)
-            .timeout(Duration::from_secs(5))
-            .header("Range", "bytes=0-65535");
+            .timeout(Duration::from_secs(3))
+            .header("Range", range_header);
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -561,46 +690,13 @@ impl StreamResolver {
             return false;
         };
         let code = r.status().as_u16();
+        if code == 416 && range_header != "bytes=0-4095" {
+            return true;
+        }
         if code != 200 && code != 206 {
             return false;
         }
-        let content_range = r
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let Ok(bytes) = r.bytes().await else {
-            return false;
-        };
-        if bytes.is_empty() {
-            return false;
-        }
-        let total_size = content_range
-            .as_deref()
-            .and_then(|cr| cr.rsplit('/').next())
-            .and_then(|s| s.parse::<u64>().ok());
-        if total_size.is_some_and(|t| t > 131_072) {
-            let mut req2 = self
-                .innertube
-                .http()
-                .get(url)
-                .timeout(Duration::from_secs(5))
-                .header("Range", "bytes=65536-69631");
-            for (k, v) in &headers {
-                req2 = req2.header(k.as_str(), v.as_str());
-            }
-            let Ok(r2) = req2.send().await else {
-                return false;
-            };
-            let code2 = r2.status().as_u16();
-            if code2 != 200 && code2 != 206 {
-                return false;
-            }
-            if !r2.bytes().await.is_ok_and(|b| !b.is_empty()) {
-                return false;
-            }
-        }
-        true
+        r.bytes().await.is_ok_and(|b| !b.is_empty())
     }
 
     fn ordered_clients(
@@ -615,7 +711,6 @@ impl StreamResolver {
         }
         let session = self.innertube.session_snapshot();
         let authed = session.has_sap_cookie_auth();
-        let has_visitor = session.visitor_data.is_some();
         let has_po = self.po_tokens.is_available();
 
         let mut list: Vec<(&'static YouTubeClient, i32)> = YouTubeClient::ALL_PLAYBACK_CANDIDATES
@@ -630,32 +725,37 @@ impl StreamResolver {
             .filter(|c| !((hints.kids || hints.want_video) && c.id == "VISIONOS_0_1"))
             .map(|c| {
                 let mut score = match c.id {
-                    "WEB_REMIX" if authed => 106,
-                    "TVHTML5" if authed => 104,
-                    "ANDROID_VR_1_43" => 96,
-                    "ANDROID_VR_1_61" => 95,
-                    "ANDROID" => 92,
-                    "VISIONOS_0_1" if has_visitor => 84,
-                    "WEB_REMIX_SABR" if authed => 90,
-                    "TVHTML5" if has_po => 88,
-                    "WEB_REMIX" if has_po => 86,
-                    "WEB_SABR" if has_po => 82,
-                    "MWEB_SABR" if has_po => 80,
-                    "WEB_REMIX_SABR" if has_po => 78,
-                    "IOS_SABR" => 76,
-                    "WEB_REMIX_SABR" => 72,
-                    "WEB_SABR" => 70,
-                    "MWEB_SABR" => 69,
-                    "WEB_REMIX" => 66,
-                    "TVHTML5" => 64,
-                    "VISIONOS" => 62,
-                    "MWEB" => 60,
-                    "WEB" => 58,
-                    "ANDROID_VR_1_65" => 48,
-                    "VISIONOS_0_1" => 46,
-                    "WEB_EMBEDDED_PLAYER" => 44,
-                    "IOS" => 40,
-                    "ANDROID_SABR" => 32,
+                    // VISIONOS_0_1 with visitorData delivers full-length direct HTTP 206 Opus/AAC
+                    // streams in ~450-900 ms with zero PO-token cutoff and instant Range seeking.
+                    "VISIONOS_0_1" if !hints.want_video && !hints.kids && !hints.age_restricted => {
+                        125
+                    }
+                    "WEB_REMIX" if authed && has_po => 118,
+                    "TVHTML5" if authed && has_po => 116,
+                    "WEB_REMIX_SABR" if authed && has_po => 114,
+                    "WEB_REMIX" if authed => 108,
+                    "TVHTML5" if authed => 106,
+                    "WEB_REMIX_SABR" if authed => 104,
+                    "TVHTML5" if has_po => 100,
+                    "WEB_REMIX" if has_po => 98,
+                    "WEB_REMIX_SABR" if has_po => 96,
+                    "WEB_SABR" if has_po => 94,
+                    "MWEB_SABR" if has_po => 92,
+                    "WEB_SABR" => 72,
+                    "MWEB_SABR" => 70,
+                    "ANDROID_SABR" => 68,
+                    "ANDROID" => 66,
+                    "ANDROID_VR_1_43" => 62,
+                    "ANDROID_VR_1_61" => 60,
+                    "IOS_SABR" => 56,
+                    "WEB_REMIX" => 54,
+                    "TVHTML5" => 52,
+                    "VISIONOS" => 50,
+                    "MWEB" => 48,
+                    "WEB" => 46,
+                    "ANDROID_VR_1_65" => 44,
+                    "WEB_EMBEDDED_PLAYER" => 40,
+                    "IOS" => 36,
                     _ => 30,
                 };
                 if hints.live && c.use_sabr {

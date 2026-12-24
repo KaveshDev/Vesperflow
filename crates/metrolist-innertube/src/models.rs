@@ -148,8 +148,9 @@ impl YouTubeClient {
         }
     }
 
-    pub const USER_AGENT_WEB: &str =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    // Kept identical to PAGE_BOUND_USER_AGENT so Web/WebRemix/SABR requests always match
+    // the BotGuard WebView engine fingerprint (Chromium on Windows, WebKit on macOS/Linux).
+    pub const USER_AGENT_WEB: &str = crate::po_token::PAGE_BOUND_USER_AGENT;
 
     pub const WEB_REMIX: Self = Self {
         login_supported: true,

@@ -20,7 +20,7 @@ pub use filter::{
 };
 pub use palette::{
     DEFAULT_SEED_ARGB, MaterialScheme, argb_to_rgba_f32, blend_argb,
-    extract_seed_color_from_image_bytes, generate_material_scheme, resolve_active_palette,
-    scheme_from_matugen, with_alpha,
+    extract_seed_color_from_image_bytes, generate_material_scheme, lerp_material_scheme,
+    resolve_active_palette, scheme_from_matugen, with_alpha,
 };
 pub use queue::{MusicQueue, PersistedQueueState, QueueEntry, SleepTimer};

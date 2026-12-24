@@ -377,10 +377,16 @@ impl HttpRangeMediaSource {
         known_size: Option<u64>,
         capture: Option<Arc<CacheCapture>>,
     ) -> Result<Self> {
-        let client = metrolist_innertube::configure_http_builder(Client::builder(), false)
-            .timeout(std::time::Duration::from_secs(20))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        static SHARED_HTTP: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        let client = if let Some(existing) = SHARED_HTTP.get() {
+            existing.clone()
+        } else {
+            let built = metrolist_innertube::configure_http_builder(Client::builder(), false)
+                .timeout(std::time::Duration::from_secs(15))
+                .connect_timeout(std::time::Duration::from_secs(8))
+                .build()?;
+            SHARED_HTTP.get_or_init(|| built.clone()).clone()
+        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -656,8 +662,12 @@ impl Seek for SabrMediaSource {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek underflow")
             })?,
             SeekFrom::End(delta) => {
-                while !self.session.is_ended() {
-                    if self.pull_next_turn()? == 0 {
+                // Avoid blocking the audio thread indefinitely trying to pull an entire song
+                // when a demuxer probes SeekFrom::End on a live SABR stream.
+                let mut turns = 0u32;
+                while !self.session.is_ended() && turns < 12 {
+                    turns += 1;
+                    if self.pull_next_turn().unwrap_or(0) == 0 {
                         break;
                     }
                 }
@@ -668,7 +678,13 @@ impl Seek for SabrMediaSource {
             }
         };
         if new_pos as usize > self.buffer.len() {
-            self.ensure_buffered_until(new_pos as usize)?;
+            let mut turns = 0u32;
+            while self.buffer.len() < new_pos as usize && !self.session.is_ended() && turns < 20 {
+                turns += 1;
+                if self.pull_next_turn().unwrap_or(0) == 0 {
+                    break;
+                }
+            }
         }
         self.pos = new_pos.min(self.buffer.len() as u64);
         Ok(self.pos)

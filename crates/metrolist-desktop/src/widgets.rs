@@ -140,26 +140,29 @@ impl<M: Clone> canvas::Program<M> for SeekSliderWidget<M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<M>> {
-        let width = bounds.width.max(1.0);
-        let frac_at = |p: Point| ((p.x - bounds.x) / width).clamp(0.0, 1.0);
+        let pad_x = 8.0f32;
+        let usable_w = (bounds.width - pad_x * 2.0).max(1.0);
+        let frac_at = |p: Point| ((p.x - (bounds.x + pad_x)) / usable_w).clamp(0.0, 1.0);
 
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_in(bounds) {
                     state.dragging = true;
-                    let f = frac_at(p);
-                    state.preview_fraction = Some(f);
-                    return Some(canvas::Action::publish((self.on_seek)(f)).and_capture());
+                    state.preview_fraction = Some(frac_at(p));
+                    return Some(canvas::Action::request_redraw().and_capture());
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let was_hover = state.hover;
                 state.hover = cursor.is_over(bounds);
                 if state.dragging
                     && let Some(p) = cursor.position()
                 {
-                    let f = frac_at(p);
-                    state.preview_fraction = Some(f);
-                    return Some(canvas::Action::publish((self.on_seek)(f)).and_capture());
+                    state.preview_fraction = Some(frac_at(p));
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                if was_hover != state.hover {
+                    return Some(canvas::Action::request_redraw());
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
@@ -196,11 +199,11 @@ impl<M: Clone> canvas::Program<M> for SeekSliderWidget<M> {
         let pad_x = 8.0f32;
         let usable_w = (bounds.width - pad_x * 2.0).max(4.0);
         let split_x = pad_x + usable_w * frac;
-        let thick = self.thickness.clamp(2.5, 7.0);
+        let thick = self.thickness.clamp(3.0, 11.0);
         let thumb_gap = if self.style == SliderStyle::SLIM {
             0.0
         } else {
-            4.5
+            6.0
         };
 
         // Inactive right track (separated cleanly around vertical capsule thumb)
@@ -287,17 +290,17 @@ impl<M: Clone> canvas::Program<M> for SeekSliderWidget<M> {
             }
         }
 
-        // Material 3 Expressive vertical capsule thumb (thickens slightly on hover/drag)
+        // Material 3 Expressive tall vertical capsule thumb (matches Metrolist Desktop)
         if self.style != SliderStyle::SLIM {
             let thumb_w = if state.dragging || state.hover {
-                5.0
+                5.5
             } else {
-                3.8
+                4.2
             };
             let thumb_h = if state.dragging || state.hover {
-                17.0
+                26.0
             } else {
-                14.0
+                22.0
             };
             let thumb = Path::rounded_rectangle(
                 Point::new(split_x - thumb_w * 0.5, mid_y - thumb_h * 0.5),
@@ -718,6 +721,131 @@ pub fn pill_badge<'a, M: 'a>(label: &str, bg: Color, fg: Color) -> Element<'a, M
             ..Default::default()
         })
         .into()
+}
+
+/// GPU-accelerated sweeping shimmer skeleton matching Metrolist Desktop's loading state.
+pub struct SkeletonShimmerCanvas {
+    pub phase: f32,
+    pub base_color: Color,
+    pub highlight_color: Color,
+    pub is_home: bool,
+}
+
+impl<M> canvas::Program<M> for SkeletonShimmerCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(200.0);
+        // Smooth continuous sweep from -0.35*w to 1.35*w every ~1.5s
+        let t = (self.phase * 0.68).rem_euclid(1.0);
+        let cx = -0.28 * w + t * 1.56 * w;
+        let half_band = (w * 0.24).max(110.0);
+        let grad = canvas::gradient::Linear::new(
+            Point::new(cx - half_band, 0.0),
+            Point::new(cx + half_band, 0.0),
+        )
+        .add_stop(0.0, self.base_color)
+        .add_stop(0.5, self.highlight_color)
+        .add_stop(1.0, self.base_color);
+
+        let mut draw_bar = |x: f32, y: f32, bw: f32, bh: f32, r: f32| {
+            let p = Path::rounded_rectangle(Point::new(x, y), Size::new(bw, bh), r.into());
+            frame.fill(&p, grad);
+        };
+
+        if self.is_home {
+            // Mood chips strip shimmer
+            let mut cx_chip = 4.0f32;
+            for cw in [84.0, 62.0, 76.0, 92.0, 80.0, 68.0, 88.0, 72.0] {
+                if cx_chip + cw > w {
+                    break;
+                }
+                draw_bar(cx_chip, 4.0, cw, 36.0, 14.0);
+                cx_chip += cw + 8.0;
+            }
+            // "Speed dial" header shimmer
+            draw_bar(4.0, 60.0, 152.0, 30.0, 8.0);
+            // 2-row horizontal tile grid shimmer
+            let tile = 172.0f32;
+            let gap = 12.0f32;
+            let cols = ((w + gap) / (tile + gap)).ceil() as usize;
+            for row_i in 0..2 {
+                let ry = 106.0 + (row_i as f32) * (tile + gap);
+                for col_i in 0..cols.min(8) {
+                    let rx = 4.0 + (col_i as f32) * (tile + gap);
+                    draw_bar(rx, ry, tile, tile, 16.0);
+                }
+            }
+            // Lower shelf heading + row
+            draw_bar(4.0, 474.0, 192.0, 24.0, 7.0);
+            for col_i in 0..cols.min(8) {
+                let rx = 4.0 + (col_i as f32) * (156.0 + 12.0);
+                draw_bar(rx, 512.0, 156.0, 156.0, 14.0);
+            }
+        } else {
+            // Search results shimmer matching uploaded Metrolist screenshot
+            let content_w = (w - 40.0).max(160.0);
+            let max_tw = (content_w - 84.0).max(80.0);
+            draw_bar(4.0, 6.0, 148.0, 26.0, 8.0);
+            for (y, tf, sf) in [(50.0f32, 0.72f32, 0.48f32), (114.0, 0.64, 0.42)] {
+                draw_bar(4.0, y, 48.0, 48.0, 10.0);
+                draw_bar(64.0, y + 8.0, max_tw * tf, 14.0, 6.0);
+                draw_bar(64.0, y + 29.0, max_tw * sf, 11.0, 5.0);
+                draw_bar(w - 14.0, y + 12.0, 3.0, 24.0, 1.5);
+            }
+            draw_bar(4.0, 194.0, 128.0, 26.0, 8.0);
+            for (y, tf, sf) in [
+                (238.0f32, 0.76f32, 0.50f32),
+                (302.0, 0.68, 0.44),
+                (366.0, 0.74, 0.40),
+                (430.0, 0.62, 0.46),
+                (494.0, 0.70, 0.38),
+            ] {
+                draw_bar(4.0, y, 48.0, 48.0, 10.0);
+                draw_bar(64.0, y + 8.0, max_tw * tf, 14.0, 6.0);
+                draw_bar(64.0, y + 29.0, max_tw * sf, 11.0, 5.0);
+                draw_bar(w - 14.0, y + 12.0, 3.0, 24.0, 1.5);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn skeleton_search_list<'a, M: 'a>(c: &MetroColors, phase: f32) -> Element<'a, M> {
+    let base = mix_color(c.background, c.surface_container_high, 0.45);
+    let highlight = mix_color(c.surface_container_highest, c.primary, 0.24);
+    Canvas::new(SkeletonShimmerCanvas {
+        phase,
+        base_color: base,
+        highlight_color: highlight,
+        is_home: false,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(560.0))
+    .into()
+}
+
+pub fn skeleton_home_grid<'a, M: 'a>(c: &MetroColors, phase: f32) -> Element<'a, M> {
+    let base = mix_color(c.background, c.surface_container_high, 0.45);
+    let highlight = mix_color(c.surface_container_highest, c.primary, 0.24);
+    Canvas::new(SkeletonShimmerCanvas {
+        phase,
+        base_color: base,
+        highlight_color: highlight,
+        is_home: true,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(668.0))
+    .into()
 }
 
 pub fn equalizer_bars_widget<'a, M: 'a>(

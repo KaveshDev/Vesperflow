@@ -341,6 +341,8 @@ pub struct MusicPlayer {
     tx: Mutex<std::sync::mpsc::Sender<PlayerCommand>>,
     #[cfg(not(target_os = "android"))]
     worker: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(not(target_os = "android"))]
+    worker_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
     dsp: Arc<Mutex<SharedDspState>>,
     telemetry: Arc<Mutex<PlaybackTelemetry>>,
     completion_waker: CompletionWakerSlot,
@@ -370,13 +372,22 @@ impl MusicPlayer {
         }));
 
         #[cfg(not(target_os = "android"))]
+        let worker_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        #[cfg(not(target_os = "android"))]
         let worker = {
             let dsp_bg = Arc::clone(&dsp);
             let tel_bg = Arc::clone(&telemetry);
             let waker_bg = Arc::clone(&completion_waker);
+            let done_bg = Arc::clone(&worker_done);
             thread::Builder::new()
                 .name("metrolist-audio-engine".into())
-                .spawn(move || audio_worker_loop(rx, dsp_bg, tel_bg, waker_bg))
+                .spawn(move || {
+                    audio_worker_loop(rx, dsp_bg, tel_bg, waker_bg);
+                    if let Ok(mut d) = done_bg.0.lock() {
+                        *d = true;
+                        done_bg.1.notify_all();
+                    }
+                })
                 .expect("spawn audio worker")
         };
         #[cfg(target_os = "android")]
@@ -386,6 +397,8 @@ impl MusicPlayer {
             tx: Mutex::new(tx),
             #[cfg(not(target_os = "android"))]
             worker: Mutex::new(Some(worker)),
+            #[cfg(not(target_os = "android"))]
+            worker_done,
             dsp,
             telemetry,
             completion_waker,
@@ -434,11 +447,14 @@ impl MusicPlayer {
     }
 
     pub fn seek_ms(&self, position_ms: i64) {
-        let _ = self
-            .tx
-            .lock()
-            .expect("tx")
-            .send(PlayerCommand::Seek(position_ms));
+        let clamped = position_ms.max(0);
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.position_ms = clamped;
+            t.is_completed = false;
+        }
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(PlayerCommand::Seek(clamped));
+        }
     }
 
     pub fn stop(&self) {
@@ -492,10 +508,24 @@ impl MusicPlayer {
 
 impl Drop for MusicPlayer {
     fn drop(&mut self) {
-        let _ = self.tx.lock().expect("tx").send(PlayerCommand::Shutdown);
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(PlayerCommand::Shutdown);
+        }
         #[cfg(not(target_os = "android"))]
-        if let Some(handle) = self.worker.lock().expect("worker").take() {
-            let _ = handle.join();
+        if let Ok(mut w) = self.worker.lock()
+            && let Some(handle) = w.take()
+        {
+            let (lock, cvar) = &*self.worker_done;
+            let exited = if let Ok(done) = lock.lock() {
+                cvar.wait_timeout_while(done, Duration::from_millis(1200), |d| !*d)
+                    .map(|(g, _)| *g)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if exited {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -567,8 +597,8 @@ fn audio_worker_loop(
     completion_waker: CompletionWakerSlot,
 ) {
     elevate_audio_worker_thread();
-    // 8 seconds of stereo 48 kHz PCM headroom prevents network/scheduling jitter from draining the output ring.
-    let ring = Arc::new(Mutex::new(RingOutputBuffer::new(48_000 * 2 * 8)));
+    // 4 seconds of stereo 48 kHz PCM headroom: crisp fast start without bloating buffered latency.
+    let ring = Arc::new(Mutex::new(RingOutputBuffer::new(48_000 * 2 * 4)));
     let device_lost = Arc::new(AtomicBool::new(false));
     let played_frames = Arc::new(AtomicI64::new(0));
     let mut preferred_device: Option<String> = None;
@@ -592,8 +622,13 @@ fn audio_worker_loop(
     let mut last_eq_config = EqualizerConfiguration::default();
 
     loop {
+        let mut coalesced_seek: Option<i64> = None;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
+                PlayerCommand::Seek(ms) => {
+                    coalesced_seek = Some(ms);
+                    continue;
+                }
                 PlayerCommand::Shutdown => return,
                 PlayerCommand::Stop => {
                     primary = None;
@@ -667,21 +702,6 @@ fn audio_worker_loop(
                 PlayerCommand::Pause => {
                     ring.lock().expect("ring").paused = true;
                     tel_shared.lock().expect("tel").is_playing = false;
-                }
-                PlayerCommand::Seek(ms) => {
-                    if let Some(ref mut d) = primary {
-                        if let Err(e) = d.decoder.seek_ms(ms) {
-                            tel_shared.lock().expect("tel").error = Some(e.to_string());
-                        } else {
-                            d.position_anchor_ms = ms;
-                            d.rendered_frames_since_anchor = 0;
-                            d.resampler.reset();
-                            d.silence_skipper.reset();
-                            d.eof = false;
-                            ring.lock().expect("ring").samples.clear();
-                            tel_shared.lock().expect("tel").position_ms = ms;
-                        }
-                    }
                 }
                 PlayerCommand::Load { spec, autoplay } => {
                     {
@@ -779,6 +799,41 @@ fn audio_worker_loop(
             }
         }
 
+        if let Some(raw_ms) = coalesced_seek
+            && let Some(ref mut d) = primary
+        {
+            let dur = d
+                .decoder
+                .duration_ms
+                .or(d.spec.duration_ms_hint)
+                .unwrap_or(0);
+            let target_ms = if dur > 500 {
+                raw_ms.clamp(0, dur.saturating_sub(250))
+            } else {
+                raw_ms.max(0)
+            };
+            {
+                let mut g = ring.lock().expect("ring");
+                g.samples.clear();
+                g.eof_reached = false;
+            }
+            if d.decoder.seek_ms(target_ms).is_ok() {
+                d.position_anchor_ms = target_ms;
+                d.rendered_frames_since_anchor = 0;
+                d.resampler.reset();
+                d.silence_skipper.reset();
+                d.eof = false;
+                if let Ok(mut t) = tel_shared.lock() {
+                    t.position_ms = target_ms;
+                    t.is_completed = false;
+                    t.error = None;
+                }
+            } else if let Ok(mut t) = tel_shared.lock() {
+                // Keep playback alive on recoverable seek failures instead of killing the deck.
+                t.position_ms = target_ms;
+            }
+        }
+
         if device_lost.swap(false, Ordering::AcqRel) {
             output = open_wasapi_output(
                 preferred_device.as_deref(),
@@ -800,8 +855,16 @@ fn audio_worker_loop(
         };
 
         if ring_paused || ring_len > (ring_max * 3) / 4 {
+            let out_rate = output.as_ref().map(|o| o.sample_rate).unwrap_or(48_000);
+            let out_ch = output.as_ref().map(|o| o.channels).unwrap_or(2);
+            let speed = dsp_shared.lock().map(|g| g.speed).unwrap_or(1.0);
+            let decoded_ms = (deck.rendered_frames_since_anchor * 1000) / i64::from(out_rate);
+            let buffered_ms = ((ring_len / out_ch.max(1)) as i64 * 1000) / i64::from(out_rate);
+            let heard_ms = (decoded_ms - buffered_ms).max(0);
+            let pos_ms = deck.position_anchor_ms + (heard_ms as f32 * speed) as i64;
             let levels = spectrum.levels();
             let mut t = tel_shared.lock().expect("tel");
+            t.position_ms = pos_ms;
             t.spectrum_levels = levels;
             if let Some(ref eq_ref) = eq {
                 t.gain_reduction_db = eq_ref.gain_reduction_db as f32;
@@ -919,8 +982,16 @@ fn audio_worker_loop(
                 }
 
                 deck.rendered_frames_since_anchor += (channel_adapted.len() / out_ch) as i64;
-                let elapsed_ms = (deck.rendered_frames_since_anchor * 1000) / i64::from(out_rate);
-                let pos_ms = deck.position_anchor_ms + (elapsed_ms as f32 * speed) as i64;
+                let buffered_samples = {
+                    let mut g = ring.lock().expect("ring");
+                    g.samples.extend(channel_adapted);
+                    g.samples.len()
+                };
+                let decoded_ms = (deck.rendered_frames_since_anchor * 1000) / i64::from(out_rate);
+                let buffered_ms =
+                    ((buffered_samples / out_ch.max(1)) as i64 * 1000) / i64::from(out_rate);
+                let heard_ms = (decoded_ms - buffered_ms).max(0);
+                let pos_ms = deck.position_anchor_ms + (heard_ms as f32 * speed) as i64;
 
                 if deck.silence_skipper.is_long_silence()
                     && let Some(target_ms) = instant_silence_seek_target(
@@ -936,8 +1007,6 @@ fn audio_worker_loop(
                     deck.rendered_frames_since_anchor = 0;
                     deck.silence_skipper.reset();
                 }
-
-                ring.lock().expect("ring").samples.extend(channel_adapted);
 
                 let levels = spectrum.levels();
                 let mut t = tel_shared.lock().expect("tel");

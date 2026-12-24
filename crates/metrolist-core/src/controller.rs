@@ -721,8 +721,9 @@ impl AppController {
             }
         }
 
-        // Blend user personalization seeds / genres into Auto-Queue so Up Next stays
-        // aligned with listener preferences while keeping RDAMVM similarity tracks first.
+        // Only fall back to personalization seeds / genres when YouTube Music RDAMVM
+        // returned too few vibe-matched songs (< 5). This ensures playing Phonk queues
+        // pure Phonk instead of mixing in unrelated saved seeds or genres.
         let seeds_raw = self.settings.get_string(FAVORITE_SEEDS_JSON, "");
         let genres_raw = self.settings.get_string(PREFERRED_GENRES, "");
         let seeds: Vec<serde_json::Value> = serde_json::from_str(&seeds_raw).unwrap_or_default();
@@ -733,7 +734,7 @@ impl AppController {
             .map(str::to_string)
             .collect();
 
-        if (!seeds.is_empty() || !genres.is_empty()) && filtered.len() < 25 {
+        if (!seeds.is_empty() || !genres.is_empty()) && filtered.len() < 5 {
             let seed_pick = seeds.first().cloned();
             let genre_pick = genres.first().cloned();
             let extra_fut = async {
@@ -1097,6 +1098,13 @@ impl AppController {
             .stream_resolver()
             .health()
             .record_failure(client_id, Some(403));
+    }
+
+    pub fn mark_stream_client_po_limited(&self, client_id: &str) {
+        self.youtube
+            .stream_resolver()
+            .health()
+            .record_po_limit_failure(client_id);
     }
 
     pub fn mark_stream_client_succeeded(&self, client_id: &str) {
@@ -1997,32 +2005,32 @@ fn is_music_video_candidate(song: &SongItem) -> bool {
     ) || song.title.to_ascii_lowercase().contains("official")
 }
 
-fn song_search_score(song: &SongItem, query_lower: &str) -> i32 {
+fn has_word_match(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let q_words: Vec<&str> = needle_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if q_words.is_empty() {
+        return haystack_lower.contains(needle_lower);
+    }
+    let h_words: Vec<&str> = haystack_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    q_words.iter().all(|qw| h_words.iter().any(|hw| hw == qw))
+}
+
+fn is_genuine_song_title_match(song: &SongItem, query_lower: &str) -> bool {
     let title_lower = song.title.to_ascii_lowercase();
-    let mut score = 0i32;
-    if title_lower == query_lower {
-        score += 100;
-    } else if title_lower.starts_with(query_lower) {
-        score += 65;
-    } else if title_lower.contains(query_lower) {
-        score += 40;
-    }
-    if song
-        .artists
-        .iter()
-        .any(|a| query_lower.contains(&a.name.to_ascii_lowercase()))
-    {
-        score += 30;
-    }
-    match song.music_video_type.as_deref() {
-        Some(MUSIC_VIDEO_TYPE_ATV) => score += 25,
-        Some(MUSIC_VIDEO_TYPE_OMV) => score += 22,
-        _ => {}
-    }
-    if song.album.is_some() {
-        score += 5;
-    }
-    score
+    let base_title = title_lower
+        .split(&['(', '['][..])
+        .next()
+        .unwrap_or(&title_lower)
+        .trim();
+    base_title == query_lower || has_word_match(&title_lower, query_lower)
 }
 
 pub fn merge_omv_into_song_page(
@@ -2035,6 +2043,7 @@ pub fn merge_omv_into_song_page(
     let mut combined: Vec<SongItem> = Vec::new();
     let mut seen = HashSet::new();
 
+    // 1. Preserve YouTube Music's genuine native `Songs` ranking order FIRST!
     for sec in &song_page.sections {
         for it in &sec.items {
             if let YTItem::Song(s) = it
@@ -2047,21 +2056,52 @@ pub fn merge_omv_into_song_page(
         }
     }
 
+    // 2. Append deduplicated genuine official music videos (OMV/ATV) whose words match
+    //    the query cleanly — never overriding YouTube Music's top results with obscure substring hits!
+    let mut matched_videos: Vec<SongItem> = Vec::new();
     for sec in video_page.sections {
         for it in sec.items {
             if let YTItem::Song(s) = it
                 && is_music_video_candidate(&s)
                 && !is_item_blocked(&YTItem::Song(s.clone()), cfg)
+                && (q_lower.is_empty() || is_genuine_song_title_match(&s, &q_lower))
                 && seen.insert(s.id.clone())
             {
-                combined.push(s);
+                matched_videos.push(s);
             }
         }
     }
 
-    if !q_lower.is_empty() {
-        combined.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
+    // Only promote an exact base-title OMV to slot 0 if YouTube Music's top song was
+    // NOT already an exact original match (e.g. only returned an Acoustic Cover / Karaoke).
+    let is_derivative_version = |t: &str| {
+        t.contains("cover")
+            || t.contains("karaoke")
+            || t.contains("tribute")
+            || t.contains("slowed")
+            || t.contains("sped up")
+            || t.contains("instrumental")
+    };
+    let top_is_exact = combined.first().is_some_and(|s| {
+        let t = s.title.to_ascii_lowercase();
+        let base = t.split(&['(', '['][..]).next().unwrap_or(&t).trim();
+        base == q_lower && !is_derivative_version(&t)
+    });
+    if !q_lower.is_empty()
+        && !top_is_exact
+        && let Some(omv_pos) = matched_videos.iter().position(|s| {
+            s.music_video_type.as_deref() == Some(MUSIC_VIDEO_TYPE_OMV) && {
+                let t = s.title.to_ascii_lowercase();
+                let base = t.split(&['(', '['][..]).next().unwrap_or(&t).trim();
+                base == q_lower && !is_derivative_version(&t)
+            }
+        })
+    {
+        let exact_omv = matched_videos.remove(omv_pos);
+        combined.insert(0, exact_omv);
     }
+
+    combined.extend(matched_videos);
 
     if let Some(first_sec) = song_page.sections.first_mut() {
         first_sec.items = combined.into_iter().map(YTItem::Song).collect();
@@ -2085,6 +2125,7 @@ pub fn enrich_summary_songs(
     let mut existing_songs: Vec<SongItem> = Vec::new();
     let mut seen = HashSet::new();
 
+    // Preserve YouTube Music's native `Songs` order verbatim (matches Metrolist & Android!)
     for grp in &summary.summaries {
         if grp.title.eq_ignore_ascii_case("Songs") {
             for it in &grp.items {
@@ -2097,26 +2138,31 @@ pub fn enrich_summary_songs(
         }
     }
 
-    let mut ranked_candidates: Vec<SongItem> = candidates
-        .into_iter()
-        .filter(|s| {
-            !is_non_music_video_title(&s.title) && !is_item_blocked(&YTItem::Song(s.clone()), cfg)
-        })
-        .collect();
-    if !q_lower.is_empty() {
-        ranked_candidates.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
-    }
-
-    for cand in ranked_candidates.into_iter().take(12) {
-        if seen.insert(cand.id.clone()) {
-            existing_songs.push(cand);
+    // Only fill up remaining slots (up to 10) with genuine OMV/ATV matches in native YTM order.
+    if existing_songs.len() < 10 {
+        for cand in candidates {
+            if existing_songs.len() >= 10 {
+                break;
+            }
+            if is_non_music_video_title(&cand.title)
+                || is_item_blocked(&YTItem::Song(cand.clone()), cfg)
+            {
+                continue;
+            }
+            if !q_lower.is_empty()
+                && !is_genuine_song_title_match(&cand, &q_lower)
+                && !cand
+                    .artists
+                    .iter()
+                    .any(|a| has_word_match(&a.name.to_ascii_lowercase(), &q_lower))
+            {
+                continue;
+            }
+            if seen.insert(cand.id.clone()) {
+                existing_songs.push(cand);
+            }
         }
     }
-
-    if !q_lower.is_empty() {
-        existing_songs.sort_by_key(|s| std::cmp::Reverse(song_search_score(s, &q_lower)));
-    }
-    existing_songs.truncate(12);
 
     if existing_songs.is_empty() {
         return;
@@ -2253,5 +2299,32 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id(), "omv1");
         assert_eq!(items[1].id(), "cover1");
+    }
+
+    #[test]
+    fn enrich_summary_preserves_ytm_order_and_rejects_substring_noise() {
+        let mut summary = SearchSummaryPage {
+            summaries: vec![metrolist_innertube::models::SearchSummary {
+                title: "Songs".into(),
+                items: vec![YTItem::Song(make_test_song(
+                    "top_mala",
+                    "MALA (feat. Anuel AA)",
+                    Some(MUSIC_VIDEO_TYPE_ATV),
+                    Some(207),
+                ))],
+                is_top_result: false,
+            }],
+            online_search_failed: false,
+        };
+        let candidates = vec![
+            make_test_song("bad_sub", "Malaika", Some(MUSIC_VIDEO_TYPE_ATV), Some(210)),
+            make_test_song("obscure", "Mala", Some(MUSIC_VIDEO_TYPE_ATV), Some(180)),
+        ];
+        let cfg = ContentFilterConfig::default();
+        enrich_summary_songs(&mut summary, candidates, "mala", &cfg);
+        let items = &summary.summaries[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id(), "top_mala");
+        assert_eq!(items[1].id(), "obscure");
     }
 }

@@ -13,8 +13,15 @@ use crate::error::{InnerTubeError, Result};
 use crate::models::YouTubeClient;
 
 pub const PAGE_BOUND_TOKEN_ORIGIN_URL: &str = "https://www.youtube.com/robots.txt";
-pub const PAGE_BOUND_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+// Must match the real engine inside the hidden WebView (WebView2 on Windows is Chromium;
+// WKWebView on macOS and WebKitGTK on Linux are WebKit) — otherwise BotGuard rejects tokens
+// and YouTube cuts SABR at ~60s / returns HTTP 403 on direct URLs.
+#[cfg(target_os = "windows")]
+pub const PAGE_BOUND_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+#[cfg(target_os = "macos")]
+pub const PAGE_BOUND_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const PAGE_BOUND_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 const BOTGUARD_REQUEST_KEY: &str = "O43z0dpjhgX20SCx4KAo";
 const BOTGUARD_GOOGLE_API_KEY: &str = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
@@ -208,6 +215,9 @@ impl PageBoundPoTokenProvider {
                 Ok(())
             }
             Err(e) => {
+                if std::env::var_os("SABR_TRACE").is_some() {
+                    eprintln!("[POTOKEN INIT FAIL] {e}");
+                }
                 tracing::warn!("PageBoundPoTokenProvider init failed: {e}");
                 self.runtime.reset();
                 let mut guard = self.state.lock().expect("potoken cache");

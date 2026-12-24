@@ -4,6 +4,7 @@ use iced::{Color, Length};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Home,
+    #[allow(dead_code)]
     Explore,
     Library,
     History,
@@ -53,6 +54,21 @@ pub enum Icon {
     LockOpen,
     Keyboard,
     Menu,
+    #[allow(dead_code)]
+    Headphones,
+    Timer,
+    MenuOpen,
+    Edit,
+    Share,
+    Logout,
+    NorthWest,
+    Extension,
+    #[allow(dead_code)]
+    ChevronDown,
+    Globe,
+    Token,
+    PlayArrowOutlined,
+    Storage,
 }
 
 pub fn render_icon<'a>(icon: Icon, size: f32, color: Color) -> Svg<'a, iced::Theme> {
@@ -171,12 +187,53 @@ pub fn render_icon<'a>(icon: Icon, size: f32, color: Color) -> Svg<'a, iced::The
             "M20 5H4c-1.1 0-1.99.9-1.99 2L2 17c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm-9 3h2v2h-2V8zm0 3h2v2h-2v-2zM8 8h2v2H8V8zm0 3h2v2H8v-2zm-1 2H5v-2h2v2zm0-3H5V8h2v2zm9 7H8v-2h8v2zm0-4h-2v-2h2v2zm0-3h-2V8h2v2zm3 3h-2v-2h2v2zm0-3h-2V8h2v2z"
         }
         Icon::Menu => "M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z",
+        Icon::Headphones => {
+            "M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h4v-8H5v-1c0-3.87 3.13-7 7-7s7 3.13 7 7v1h-4v8h4c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9z"
+        }
+        Icon::Timer => {
+            "M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"
+        }
+        Icon::MenuOpen => {
+            "M3 18h13v-2H3v2zm0-5h10v-2H3v2zm0-7v2h13V6H3zm18 9.59L17.42 12 21 8.41 19.59 7l-5 5 5 5L21 15.59z"
+        }
+        Icon::Edit => {
+            "M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.9959.9959 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"
+        }
+        Icon::Share => {
+            "M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z"
+        }
+        Icon::Logout => {
+            "M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"
+        }
+        Icon::NorthWest => "M5 15h2V8.41L18.59 20 20 18.59 8.41 7H15V5H5v10z",
+        Icon::Extension => {
+            "M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z"
+        }
+        Icon::ChevronDown => "M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z",
+        Icon::Globe => {
+            "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"
+        }
+        Icon::Token => {
+            "M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 22 12 18.27 5.82 22 7 14.14l-5-4.87 6.91-1.01L12 2z"
+        }
+        Icon::PlayArrowOutlined => "M10 8.64L15.27 12 10 15.36V8.64M8 5v14l11-7L8 5z",
+        Icon::Storage => {
+            "M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"
+        }
     };
-    let bytes = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="{d}"/></svg>"#
-    )
-    .into_bytes();
-    Svg::new(svg::Handle::from_memory(bytes))
+    let idx = icon as usize;
+    const COUNT: usize = Icon::Storage as usize + 1;
+    static CACHE: std::sync::OnceLock<[std::sync::OnceLock<svg::Handle>; COUNT]> =
+        std::sync::OnceLock::new();
+    let table = CACHE.get_or_init(|| std::array::from_fn(|_| std::sync::OnceLock::new()));
+    let handle = table[idx].get_or_init(|| {
+        let bytes = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="{d}"/></svg>"#
+        )
+        .into_bytes();
+        svg::Handle::from_memory(bytes)
+    });
+    Svg::new(handle.clone())
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_, _| svg::Style { color: Some(color) })

@@ -2,7 +2,7 @@ use iced::widget::{
     Column, Row, Space, button, column, container, image, mouse_area, row, scrollable, slider,
     text, text_input, toggler,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 use metrolist_core::ContentFilterConfig;
 use metrolist_settings::keys::{
     APPLE_MUSIC_ARTIST_IMAGES, AUDIO_OUTPUT_DEVICE, AUTO_BACKUP_ENABLED, AUTO_BACKUP_FREQUENCY,
@@ -29,9 +29,9 @@ use metrolist_win::webview::WebLoginTarget;
 use crate::icons::{Icon, render_icon};
 use crate::state::{DesktopAppState, Message, ModalOverlay, SettingsPageId};
 use crate::theme::{
-    MetroColors, danger_btn, dialog_card_style, filled_btn, ghost_btn, metro_toggler_style,
-    nav_item_btn, outlined_btn, outlined_card_style, search_input_style, surface_container_style,
-    thin_scrollable_style, tonal_btn,
+    MetroColors, connected_card_style, connected_pill_btn, danger_btn, filled_btn, ghost_btn,
+    metro_toggler_style, mix_color, outlined_btn, outlined_card_style, search_input_style,
+    surface_container_style, thin_scrollable_style, tonal_btn,
 };
 use crate::widgets::{cover_art_widget, format_bytes};
 
@@ -42,71 +42,239 @@ pub fn view_settings_overlay<'a>(
 ) -> Element<'a, Message> {
     let query = state.settings_search.trim().to_ascii_lowercase();
 
-    let mut nav_col = Column::new().spacing(4);
-    for &p in SettingsPageId::ALL_VISIBLE {
-        let title = p.title();
-        if !query.is_empty() && !title.to_ascii_lowercase().contains(&query) {
-            continue;
-        }
-        let active = p == page;
-        let icon_opt = match p {
-            SettingsPageId::Appearance | SettingsPageId::AppearanceNavigation => {
-                Some(Icon::Palette)
-            }
-            SettingsPageId::Privacy | SettingsPageId::BlockedContent => Some(Icon::Shield),
-            SettingsPageId::About => Some(Icon::Info),
-            _ => None,
-        };
-        let row_content: Element<'a, Message> = if let Some(ic) = icon_opt {
-            row![
-                render_icon(
-                    ic,
-                    16.0,
-                    if active {
-                        c.on_secondary_container
-                    } else {
-                        c.on_surface_variant
-                    }
+    type NavEntry = (SettingsPageId, Icon, &'static str, &'static str);
+    let groups: &[(&str, &[NavEntry])] = &[
+        (
+            "Interface",
+            &[
+                (
+                    SettingsPageId::Appearance,
+                    Icon::Palette,
+                    "Appearance",
+                    "Theme, fonts and player appearance",
                 ),
-                text(title).size(13),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            text(title).size(13).into()
-        };
-        nav_col = nav_col.push(
-            button(row_content)
-                .padding([8, 12])
+                (
+                    SettingsPageId::Content,
+                    Icon::Globe,
+                    "Content",
+                    "Language, feed, discovery",
+                ),
+                (
+                    SettingsPageId::ContentHome,
+                    Icon::Home,
+                    "Home sections",
+                    "Visible shelves and feed layout",
+                ),
+                (
+                    SettingsPageId::AppearanceNavigation,
+                    Icon::Menu,
+                    "Navigation",
+                    "Sidebar order and layout density",
+                ),
+            ],
+        ),
+        (
+            "Playback",
+            &[
+                (
+                    SettingsPageId::Player,
+                    Icon::PlayArrowOutlined,
+                    "Player and audio",
+                    "Audio, transitions, queue",
+                ),
+                (
+                    SettingsPageId::PlayerQueue,
+                    Icon::Queue,
+                    "Queue and playback",
+                    "Auto-queue, shuffle, skip",
+                ),
+                (
+                    SettingsPageId::Lyrics,
+                    Icon::Lyrics,
+                    "Lyrics",
+                    "Lyric fetching and timing",
+                ),
+                (
+                    SettingsPageId::LyricsAiTranslation,
+                    Icon::Globe,
+                    "Lyrics translation",
+                    "AI translation providers",
+                ),
+                (
+                    SettingsPageId::LyricsRomanization,
+                    Icon::Edit,
+                    "Romanization",
+                    "Phonetic lyric scripts",
+                ),
+            ],
+        ),
+        (
+            "Privacy & security",
+            &[
+                (
+                    SettingsPageId::Privacy,
+                    Icon::Shield,
+                    "Privacy",
+                    "History, screenshot restrictions",
+                ),
+                (
+                    SettingsPageId::BlockedContent,
+                    Icon::Lock,
+                    "Blocked & aliases",
+                    "Blocked artists, songs and aliases",
+                ),
+            ],
+        ),
+        (
+            "Storage & data",
+            &[
+                (
+                    SettingsPageId::Storage,
+                    Icon::Storage,
+                    "Storage and cache",
+                    "Downloads, folders, cache size",
+                ),
+                (
+                    SettingsPageId::BackupRestore,
+                    Icon::Refresh,
+                    "Backup and restore",
+                    "Export, restore, import library",
+                ),
+                (
+                    SettingsPageId::PlaylistImport,
+                    Icon::Upload,
+                    "Import playlists",
+                    "Spotify, Apple, CSV & URLs",
+                ),
+                (
+                    SettingsPageId::Integrations,
+                    Icon::Extension,
+                    "Integrations",
+                    "Accounts, Discord, Last.fm",
+                ),
+                (
+                    SettingsPageId::Updates,
+                    Icon::CloudDownload,
+                    "Updates",
+                    "Check for new versions",
+                ),
+                (
+                    SettingsPageId::Devtools,
+                    Icon::Tune,
+                    "Developer tools",
+                    "Playback clients and logs",
+                ),
+                (
+                    SettingsPageId::About,
+                    Icon::Info,
+                    "About",
+                    "Version, license, diagnostics",
+                ),
+            ],
+        ),
+    ];
+
+    let mut nav_col = Column::new().spacing(8);
+    for (group_title, items) in groups {
+        let mut group_items = Column::new().spacing(6);
+        let mut any = false;
+        for &(p, icon, title, subtitle) in *items {
+            if !query.is_empty()
+                && !title.to_ascii_lowercase().contains(&query)
+                && !subtitle.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            any = true;
+            let active = p == page;
+            let card_bg = if active {
+                c.primary_container
+            } else {
+                c.surface_container
+            };
+            let title_fg = if active {
+                c.on_primary_container
+            } else {
+                c.on_surface
+            };
+            let sub_fg = if active {
+                Color {
+                    a: 0.85,
+                    ..c.on_primary_container
+                }
+            } else {
+                c.on_surface_variant
+            };
+            group_items = group_items.push(
+                button(
+                    row![
+                        render_icon(icon, 20.0, title_fg),
+                        Space::new().width(Length::Fixed(14.0)),
+                        column![
+                            text(title).size(13).color(title_fg),
+                            text(subtitle).size(11).color(sub_fg),
+                        ]
+                        .spacing(2),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 14])
                 .width(Length::Fill)
-                .style(nav_item_btn(c.clone(), active))
+                .style(connected_pill_btn(card_bg, title_fg, 16.0.into()))
                 .on_press(Message::OpenModal(ModalOverlay::Settings(p))),
-        );
+            );
+        }
+        if any {
+            nav_col = nav_col
+                .push(container(text(*group_title).size(12).color(c.primary)).padding([6, 8]));
+            nav_col = nav_col.push(group_items);
+        }
     }
+
+    let search_bg = mix_color(c.surface_container_low, c.surface_container_highest, 0.45);
+    let s_fg = c.on_surface;
+    let s_muted = c.on_surface_variant;
+    let s_pri = c.primary;
+    let search_pill = container(
+        row![
+            render_icon(Icon::Search, 18.0, s_muted),
+            Space::new().width(Length::Fixed(8.0)),
+            text_input("Search settings", &state.settings_search)
+                .on_input(Message::SettingsSearchChanged)
+                .size(13)
+                .width(Length::Fill)
+                .padding([6, 4])
+                .style(move |_, _| text_input::Style {
+                    background: iced::Background::Color(iced::Color::TRANSPARENT),
+                    border: iced::Border {
+                        color: iced::Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 0.0.into(),
+                    },
+                    icon: s_muted,
+                    placeholder: s_muted,
+                    value: s_fg,
+                    selection: iced::Color { a: 0.35, ..s_pri },
+                }),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 14])
+    .style(surface_container_style(search_bg, 22.0));
 
     let left_rail = container(
         column![
-            row![
-                render_icon(Icon::Settings, 20.0, c.primary),
-                text("Settings").size(18).color(c.on_surface),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text_input("Filter settings...", &state.settings_search)
-                .on_input(Message::SettingsSearchChanged)
-                .style(search_input_style(c.clone()))
-                .padding([7, 12]),
+            search_pill,
             scrollable(nav_col)
                 .height(Length::Fill)
                 .style(thin_scrollable_style(c.clone())),
         ]
         .spacing(12)
-        .padding(14),
+        .padding([16, 14]),
     )
-    .width(Length::Fixed(230.0))
+    .width(Length::Fixed(276.0))
     .height(Length::Fill)
-    .style(surface_container_style(c.surface_container, 16.0));
+    .style(surface_container_style(c.surface_container_low, 0.0));
 
     let page_body = match page {
         SettingsPageId::Appearance => view_appearance(state, c),
@@ -130,9 +298,9 @@ pub fn view_settings_overlay<'a>(
     };
 
     let right_header = row![
-        text(page.title()).size(20).color(c.on_surface),
+        text(page.title()).size(26).color(c.on_surface),
         Space::new().width(Length::Fill),
-        button(render_icon(Icon::Close, 18.0, c.on_surface_variant))
+        button(render_icon(Icon::Close, 20.0, c.on_surface_variant))
             .padding(6)
             .style(ghost_btn(c.clone(), 16.0))
             .on_press(Message::CloseModal),
@@ -146,19 +314,79 @@ pub fn view_settings_overlay<'a>(
                 .height(Length::Fill)
                 .style(thin_scrollable_style(c.clone())),
         ]
-        .spacing(14)
-        .padding([18, 22]),
+        .spacing(16)
+        .padding([20, 26]),
     )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .style(surface_container_style(c.background, 0.0));
 
-    let mc = c.clone();
-    let card = container(row![left_rail, right_pane].spacing(6).padding(8))
-        .width(Length::Fixed(900.0))
-        .height(Length::Fixed(580.0))
-        .style(move |_| dialog_card_style(&mc));
+    let shell_bg = c.surface_container_low;
+    let border_col = iced::Color {
+        a: 0.45,
+        ..c.outline_variant
+    };
+    let card = container(row![left_rail, right_pane].spacing(0))
+        .width(Length::Fixed(960.0))
+        .height(Length::Fixed(620.0))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(shell_bg)),
+            border: iced::Border {
+                color: border_col,
+                width: 1.0,
+                radius: 22.0.into(),
+            },
+            ..Default::default()
+        });
 
     mouse_area(card).on_press(Message::Noop).into()
+}
+
+fn stacked_settings_item<'a>(
+    c: &MetroColors,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    trailing: Element<'a, Message>,
+    top_r: f32,
+    bot_r: f32,
+) -> Element<'a, Message> {
+    let mut text_col = Column::new().spacing(2).width(Length::Fill);
+    text_col = text_col.push(text(title).size(14).color(c.on_surface));
+    if let Some(sub) = subtitle {
+        text_col = text_col.push(text(sub).size(11).color(c.on_surface_variant));
+    }
+    container(
+        row![text_col, trailing]
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .padding([14, 18]),
+    )
+    .width(Length::Fill)
+    .style(connected_card_style(c.surface_container, top_r, bot_r))
+    .into()
+}
+
+fn stacked_toggle_item<'a>(
+    c: &MetroColors,
+    title: &'a str,
+    subtitle: &'a str,
+    value: bool,
+    msg: Message,
+    top_r: f32,
+    bot_r: f32,
+) -> Element<'a, Message> {
+    stacked_settings_item(
+        c,
+        title,
+        Some(subtitle),
+        toggler(value)
+            .style(metro_toggler_style(c.clone()))
+            .on_toggle(move |_| msg.clone())
+            .into(),
+        top_r,
+        bot_r,
+    )
 }
 
 fn section_card<'a>(
@@ -248,21 +476,16 @@ fn view_appearance<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
     let density_row = density_row.wrap();
 
     column![
-        section_card(
-            c,
-            "Theme Mode",
-            column![
+        text("Theme").size(13).color(c.primary),
+        column![
+            stacked_settings_item(
+                c,
+                "Theme mode",
+                None,
                 chip_row(
                     c,
                     &[
-                        (
-                            if cfg!(target_os = "windows") {
-                                "Auto (Windows)"
-                            } else {
-                                "Auto (System)"
-                            },
-                            ThemeMode::AUTO,
-                        ),
+                        ("Auto", ThemeMode::AUTO),
                         ("Light", ThemeMode::LIGHT),
                         ("Dark", ThemeMode::DARK),
                         ("Pure Black", ThemeMode::PURE_BLACK),
@@ -270,92 +493,87 @@ fn view_appearance<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
                     theme_mode,
                     Message::SetThemeMode,
                 ),
-                bool_row(
-                    c,
-                    "Auto Pure Black in Dark Mode",
-                    "Use true #000000 surface when dark theme is active",
-                    s.auto_pure_black(),
-                    Message::SetPureBlack(!s.auto_pure_black()),
-                ),
-            ]
-            .spacing(12)
-            .into(),
-        ),
-        section_card(
-            c,
-            "Dynamic Color & Material You",
-            column![
-                bool_row(
-                    c,
-                    "Dynamic Album Artwork Theme",
-                    "Extract Material You palette from currently playing artwork",
-                    s.dynamic_theme(),
-                    Message::SetDynamicTheme(!s.dynamic_theme()),
-                ),
-                bool_row(
-                    c,
-                    if cfg!(target_os = "windows") {
-                        "Follow Windows Accent Color"
-                    } else {
-                        "Follow System Accent Color"
-                    },
-                    if cfg!(target_os = "macos") {
-                        "Sync app seed color with macOS accent colorization"
-                    } else if cfg!(target_os = "linux") {
-                        "Sync app seed color with desktop environment accent colorization"
-                    } else {
-                        "Sync app seed color with Windows DWM accent colorization"
-                    },
-                    s.material_you_enabled(),
-                    Message::SetMaterialYou(!s.material_you_enabled()),
-                ),
-                bool_row(
-                    c,
-                    "External Matugen Palette Watcher",
-                    "Live-reload Material colors from colors.json or colors-dark.json",
-                    s.matugen_theme(),
-                    Message::SetMatugenTheme(!s.matugen_theme()),
-                ),
-                text("Palette Variant").size(12).color(c.on_surface_variant),
+                18.0,
+                4.0,
+            ),
+            stacked_toggle_item(
+                c,
+                "Matugen colors",
+                "Use the wallpaper palette Matugen writes to colors.json",
+                s.matugen_theme(),
+                Message::SetMatugenTheme(!s.matugen_theme()),
+                4.0,
+                4.0,
+            ),
+            stacked_toggle_item(
+                c,
+                "Material You",
+                "Use a generated Material color scheme",
+                s.material_you_enabled(),
+                Message::SetMaterialYou(!s.material_you_enabled()),
+                4.0,
+                4.0,
+            ),
+            stacked_toggle_item(
+                c,
+                "Colors from song artwork",
+                "Override app colors with the current song artwork when available",
+                s.dynamic_theme(),
+                Message::SetDynamicTheme(!s.dynamic_theme()),
+                4.0,
+                4.0,
+            ),
+            stacked_toggle_item(
+                c,
+                "Auto Pure Black in Dark Mode",
+                "Use true #000000 surface when dark theme is active",
+                s.auto_pure_black(),
+                Message::SetPureBlack(!s.auto_pure_black()),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Palette style",
+                Some("Change how the app combines generated theme colors"),
                 chip_row(
                     c,
                     &[
-                        ("Tonal Spot", ThemePaletteStyle::TONAL_SPOT),
+                        ("Tonal", ThemePaletteStyle::TONAL_SPOT),
                         ("Vibrant", ThemePaletteStyle::VIBRANT),
                         ("Expressive", ThemePaletteStyle::EXPRESSIVE),
                         ("Rainbow", ThemePaletteStyle::RAINBOW),
-                        ("Fruit Salad", ThemePaletteStyle::FRUIT_SALAD),
-                        ("Monochrome", ThemePaletteStyle::MONOCHROME),
                         ("Neutral", ThemePaletteStyle::NEUTRAL),
                         ("Content", ThemePaletteStyle::CONTENT),
                     ],
                     palette_style,
                     Message::SetThemeStyle,
                 ),
-                row![
-                    text("Custom Seed Hex")
-                        .size(12)
-                        .color(c.on_surface)
-                        .width(Length::Fixed(130.0)),
-                    text_input("#D0BCFF", &state.custom_seed_input)
-                        .on_input(Message::SetCustomSeedHex)
-                        .style(search_input_style(c.clone()))
-                        .padding([6, 10])
-                        .width(Length::Fixed(140.0)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(12)
-            .into(),
-        ),
-        section_card(
-            c,
-            "Player & Slider Style",
-            column![
-                text("Fullscreen Player Style")
-                    .size(12)
-                    .color(c.on_surface_variant),
+                4.0,
+                18.0,
+            ),
+        ]
+        .spacing(3),
+        Space::new().height(Length::Fixed(6.0)),
+        text("Player & appearance").size(13).color(c.primary),
+        column![
+            stacked_settings_item(
+                c,
+                "Custom seed hex",
+                Some("Override the primary palette seed color"),
+                text_input("#D0BCFF", &state.custom_seed_input)
+                    .on_input(Message::SetCustomSeedHex)
+                    .style(search_input_style(c.clone()))
+                    .padding([6, 10])
+                    .width(Length::Fixed(130.0))
+                    .into(),
+                18.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Fullscreen player style",
+                None,
                 chip_row(
                     c,
                     &[
@@ -366,9 +584,13 @@ fn view_appearance<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
                     player_type,
                     Message::SetPlayerType,
                 ),
-                text("Miniplayer Style")
-                    .size(12)
-                    .color(c.on_surface_variant),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Miniplayer style",
+                None,
                 chip_row(
                     c,
                     &[
@@ -379,27 +601,32 @@ fn view_appearance<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
                     mini_type,
                     Message::SetMiniPlayerType,
                 ),
-                text("Fullscreen Background")
-                    .size(12)
-                    .color(c.on_surface_variant),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Player background",
+                None,
                 chip_row(
                     c,
                     &[
-                        ("Blurred Artwork", PlayerBackgroundStyle::BLURRED_ARTWORK),
+                        ("Blurred", PlayerBackgroundStyle::BLURRED_ARTWORK),
                         ("Solid", PlayerBackgroundStyle::SOLID),
                         ("Gradient", PlayerBackgroundStyle::GRADIENT),
-                        (
-                            "Animated Gradient",
-                            PlayerBackgroundStyle::ANIMATED_GRADIENT
-                        ),
-                        ("Liquid Shader", PlayerBackgroundStyle::LIQUID),
+                        ("Animated", PlayerBackgroundStyle::ANIMATED_GRADIENT),
+                        ("Liquid", PlayerBackgroundStyle::LIQUID),
                     ],
                     bg_style,
                     Message::SetPlayerBgStyle,
                 ),
-                text("Seek Slider Style")
-                    .size(12)
-                    .color(c.on_surface_variant),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Seek slider style",
+                None,
                 chip_row(
                     c,
                     &[
@@ -407,57 +634,66 @@ fn view_appearance<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
                         ("Wavy", SliderStyle::WAVY),
                         ("Squiggly", SliderStyle::SQUIGGLY),
                         ("Linear", SliderStyle::LINEAR),
-                        ("Linear Wavy", SliderStyle::LINEAR_WAVY),
                         ("Slim", SliderStyle::SLIM),
                     ],
                     slider_style,
                     Message::SetSliderStyle,
                 ),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(
+                c,
+                "Track thickness",
+                None,
                 row![
-                    text("Track Thickness")
-                        .size(12)
-                        .color(c.on_surface)
-                        .width(Length::Fixed(120.0)),
                     slider(2.0f32..=10.0f32, thickness, Message::SetSliderThickness)
                         .step(0.5f32)
-                        .width(Length::Fill),
+                        .width(Length::Fixed(150.0)),
                     text(format!("{thickness:.1} px"))
                         .size(12)
                         .color(c.on_surface_variant),
                 ]
                 .spacing(10)
-                .align_y(Alignment::Center),
-                text("UI Density Scale")
-                    .size(12)
-                    .color(c.on_surface_variant),
-                density_row,
-                bool_row(
+                .align_y(Alignment::Center)
+                .into(),
+                4.0,
+                4.0,
+            ),
+            stacked_settings_item(c, "UI density scale", None, density_row.into(), 4.0, 4.0,),
+            stacked_toggle_item(
+                c,
+                "Reduce motion",
+                "Snap tab transitions and card hover fades immediately",
+                s.get_bool(REDUCE_MOTION, false),
+                Message::SetBoolSetting(REDUCE_MOTION, !s.get_bool(REDUCE_MOTION, false)),
+                4.0,
+                4.0,
+            ),
+            {
+                let cur_backend = s.get_string(DESKTOP_RENDER_BACKEND, "wgpu");
+                let is_gpu = !cur_backend.eq_ignore_ascii_case("tiny-skia");
+                stacked_toggle_item(
                     c,
-                    "Reduce Motion",
-                    "Snap tab transitions and card hover fades immediately",
-                    s.get_bool(REDUCE_MOTION, false),
-                    Message::SetBoolSetting(REDUCE_MOTION, !s.get_bool(REDUCE_MOTION, false)),
-                ),
-                {
-                    let cur_backend = s.get_string(DESKTOP_RENDER_BACKEND, "tiny-skia");
-                    let is_gpu = cur_backend.eq_ignore_ascii_case("wgpu");
-                    bool_row(
-                        c,
-                        "Hardware GPU Shaders (High RAM Mode, restart to apply)",
-                        "Off (recommended): ~58 MB RAM CPU renderer; On: DirectX/wgpu liquid shaders (~170 MB RAM)",
-                        is_gpu,
-                        Message::SetStringSetting(
-                            DESKTOP_RENDER_BACKEND,
-                            if is_gpu { "tiny-skia".into() } else { "wgpu".into() },
-                        ),
-                    )
-                },
-            ]
-            .spacing(10)
-            .into(),
-        ),
+                    "Hardware GPU acceleration",
+                    "On (recommended): smooth 60+ FPS DirectX/wgpu rendering; Off: low-RAM CPU mode (restart to apply)",
+                    is_gpu,
+                    Message::SetStringSetting(
+                        DESKTOP_RENDER_BACKEND,
+                        if is_gpu {
+                            "tiny-skia".into()
+                        } else {
+                            "wgpu".into()
+                        },
+                    ),
+                    4.0,
+                    18.0,
+                )
+            },
+        ]
+        .spacing(3),
     ]
-    .spacing(14)
+    .spacing(10)
     .into()
 }
 

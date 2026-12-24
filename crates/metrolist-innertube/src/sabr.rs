@@ -903,6 +903,14 @@ impl SabrStreamSession {
                             "SABR stream protection blocked playback (status {status})"
                         )));
                     }
+                    SabrEvent::StreamProtectionStatus { status: 2, .. }
+                        if self.turn > 1 && self.buffered_end_ms >= 55_000 =>
+                    {
+                        return Err(InnerTubeError::Sabr(format!(
+                            "SABR attestation remained pending at {}ms (PO token rejected/missing)",
+                            self.buffered_end_ms
+                        )));
+                    }
                     SabrEvent::Error { error_type, code } => {
                         return Err(InnerTubeError::Sabr(format!(
                             "SABR error {code}: {}",

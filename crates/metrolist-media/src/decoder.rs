@@ -124,7 +124,8 @@ impl AudioDecoder {
     pub fn seek_ms(&mut self, position_ms: i64) -> Result<()> {
         let pos_ms = position_ms.max(0);
         let target = Time::from_millis(pos_ms);
-        self.format
+        let seek_res = self
+            .format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -132,7 +133,16 @@ impl AudioDecoder {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(|e| MediaError::Decode(e.to_string()))?;
+            .or_else(|_| {
+                self.format.seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time: target,
+                        track_id: Some(self.track_id),
+                    },
+                )
+            });
+        seek_res.map_err(|e| MediaError::Decode(e.to_string()))?;
         self.decoder.reset();
         self.last_pts_ms = Some(pos_ms);
         Ok(())

@@ -142,6 +142,13 @@ mod imp {
             });
         }
     }
+
+    impl Drop for AppTray {
+        fn drop(&mut self) {
+            MenuEvent::set_event_handler(None);
+            TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

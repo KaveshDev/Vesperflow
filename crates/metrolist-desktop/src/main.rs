@@ -226,17 +226,17 @@ fn main() -> iced::Result {
     let cli_arg = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     let paths = AppPaths::resolve();
     let _ = paths.ensure_dirs();
-    // Apply Low-Memory software renderer (`tiny-skia`, ~58 MB RAM) by default before spawning threads
-    // unless `ICED_BACKEND` env var is set or user explicitly chose `"wgpu"` in settings.
+    // Default to Hardware GPU (`wgpu` / DirectX / Vulkan) for silky 60+ FPS animations.
+    // Only fall back to software `tiny-skia` if `ICED_BACKEND` env var or settings explicitly opt in.
     if std::env::var_os("ICED_BACKEND").is_none() {
         let props_path = paths.config_dir.join("metrolist.properties");
-        let want_wgpu = std::fs::read_to_string(&props_path)
+        let want_cpu = std::fs::read_to_string(&props_path)
             .ok()
             .is_some_and(|txt| {
                 txt.lines()
-                    .any(|l| l.trim_start().starts_with("desktopRenderBackend=wgpu"))
+                    .any(|l| l.trim_start().starts_with("desktopRenderBackend=tiny-skia"))
             });
-        if !want_wgpu {
+        if want_cpu {
             // SAFETY: executed strictly on the single main thread at process entry before spawning any worker threads.
             unsafe {
                 std::env::set_var("ICED_BACKEND", "tiny-skia");
@@ -318,6 +318,11 @@ fn main() -> iced::Result {
             text_color: theme.palette().text,
         })
         .font(assets::WRAPPED_FLEX_TTF)
+        .default_font(if cfg!(target_os = "windows") {
+            iced::Font::with_name("Segoe UI")
+        } else {
+            iced::Font::DEFAULT
+        })
         .run()
 }
 
@@ -448,11 +453,15 @@ fn boot_app(
         matugen_palette: None,
         windows_accent: win_accent,
         windows_dark: win_dark,
-        active_scheme,
+        active_scheme: active_scheme.clone(),
+        target_scheme: active_scheme.clone(),
+        theme_blend_from: active_scheme,
+        theme_blend_anim: 1.0,
         active_theme,
         current_preblurred: None,
         previous_preblurred: None,
         current_preblurred_img: None,
+        current_art_hq: None,
         software_renderer: std::env::var("ICED_BACKEND")
             .map(|v| v.eq_ignore_ascii_case("tiny-skia"))
             .unwrap_or(false),
@@ -473,10 +482,14 @@ fn boot_app(
         spin_phase: 0.0,
         wave_amplitude_anim: 0.0,
         play_morph_anim: 0.0,
-        sidebar_width_anim: 220.0,
+        sidebar_width_anim: 228.0,
         right_panel_anim: 0.0,
         toast_anim: 0.0,
         page_fade_anim: 1.0,
+        home_fade_anim: 1.0,
+        modal_anim: 1.0,
+        fullscreen_anim: 1.0,
+        search_expand_anim: 0.0,
         destination: NavDestination::Home,
         back_stack: Vec::new(),
         forward_stack: Vec::new(),
@@ -505,6 +518,8 @@ fn boot_app(
         search_suggestions: Vec::new(),
         search_suggested_items: Vec::new(),
         search_overlay_open: false,
+        account_menu_open: false,
+        more_menu_open: false,
         search_loading: false,
         search_loading_more: false,
         browse_loading_key: None,
@@ -537,6 +552,7 @@ fn boot_app(
         stream_request_id: 0,
         stream_loading: false,
         stream_retry_count: 0,
+        pending_resume_ms: None,
         active_stream_client_id: None,
         stream_client_confirmed: false,
         last_telemetry_error_shown: None,
@@ -547,6 +563,9 @@ fn boot_app(
         lyrics_timing: metrolist_lyrics::models::LyricsTimingKind::Plain,
         translated_lyrics_lines: Vec::new(),
         lyrics_loading: false,
+        lyrics_auto_sync: true,
+        lyrics_last_active_idx: None,
+        lyrics_line_anim: 1.0,
         sponsorblock_segments: Vec::new(),
         playback_speed,
         playback_pitch,
@@ -678,6 +697,9 @@ fn boot_app(
     if !startup_urls.is_empty() {
         tasks.push(app.fetch_missing_covers(startup_urls));
     }
+    if let Some(cur_thumb) = app.state.current_song().and_then(song_thumbnail_url) {
+        tasks.push(app.spawn_cover_art_effects(cur_thumb));
+    }
 
     if app.state.modal == ModalOverlay::Onboarding {
         app.state.onboarding_suggestions_loading = true;
@@ -763,12 +785,11 @@ impl DesktopApp {
             }),
         ];
 
-        if self.state.has_active_animations() {
-            subs.push(window::frames().map(|_| Message::Tick));
-        } else if self.state.has_visible_realtime_meter()
+        if self.state.has_active_animations()
+            || self.state.has_visible_realtime_meter()
             || self.state.is_awaiting_stream_playback()
         {
-            subs.push(iced::time::every(Duration::from_millis(45)).map(|_| Message::Tick));
+            subs.push(window::frames().map(|_| Message::Tick));
         } else if self.state.is_steady_playing() && self.state.has_visible_playback_ui() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick));
         } else if self.state.is_steady_playing() {
@@ -1531,6 +1552,14 @@ impl DesktopApp {
             }
             Message::SetSearchOverlay(open) => {
                 self.state.search_overlay_open = open;
+                if open {
+                    self.state.account_menu_open = false;
+                    self.state.more_menu_open = false;
+                    self.state.search_expand_anim = self.state.search_expand_anim.max(0.16);
+                    self.state.text_input_focused = true;
+                    return iced::widget::operation::focus("spotlight-search-input");
+                }
+                self.state.text_input_focused = false;
                 Task::none()
             }
             Message::OpenSearchSuggestion(q) => {
@@ -1739,6 +1768,7 @@ impl DesktopApp {
                         }
                         let urls = collect_home_cover_urls(&home);
                         self.state.home_page = Some(home);
+                        self.state.home_fade_anim = 0.0;
                         self.fetch_missing_covers(urls)
                     }
                     Err(e) => {
@@ -1890,8 +1920,12 @@ impl DesktopApp {
                 url,
                 seed,
                 preblurred,
+                hq_handle,
             } => {
                 if self.rt.last_cover_extract_song.as_deref() == Some(url.as_str()) {
+                    if let Some(hq) = hq_handle {
+                        self.state.current_art_hq = Some((url.clone(), hq));
+                    }
                     if let Some(s) = seed {
                         self.state.dynamic_seed_argb = Some(s);
                         self.refresh_theme_and_dwm();
@@ -1925,9 +1959,15 @@ impl DesktopApp {
                 if songs.is_empty() {
                     return Task::none();
                 }
+                let idx = start_index.min(songs.len().saturating_sub(1));
+                let eff_playlist_id = playlist_id.or_else(|| {
+                    (songs.len() == 1 && !songs[idx].is_local)
+                        .then(|| format!("RDAMVM{}", songs[idx].id))
+                });
                 {
                     let mut q = self.state.ctrl.queue.lock().expect("queue lock");
-                    q.play_list(songs, start_index, source_title, playlist_id);
+                    q.play_list(songs, idx, source_title, eff_playlist_id);
+                    q.continuation = None;
                 }
                 self.state.sync_queue_snapshot();
                 self.start_current_track(true)
@@ -2090,7 +2130,13 @@ impl DesktopApp {
                         self.state.active_stream_client_id = src.client_id.clone();
                         self.state.stream_client_confirmed = false;
                         self.state.last_telemetry_error_shown = None;
-                        self.state.ctrl.player.load(src.spec.clone(), true);
+                        let mut spec = src.spec.clone();
+                        if let Some(resume_ms) = self.state.pending_resume_ms.take()
+                            && resume_ms > 1500
+                        {
+                            spec.start_position_ms = resume_ms;
+                        }
+                        self.state.ctrl.player.load(spec, true);
                         self.state.current_video_url = src.video_url.clone();
                         self.state.video_frame = None;
                         self.state.last_scrobbled_song_id = None;
@@ -2104,15 +2150,25 @@ impl DesktopApp {
                             let mime = src.mime_type.clone();
                             tasks.push(Task::perform(
                                 async move {
-                                    let _ = ctrl
-                                        .fetch_and_cache_stream(
-                                            &cs,
-                                            &url,
-                                            &headers,
-                                            &ext,
-                                            mime.as_deref(),
-                                        )
-                                        .await;
+                                    // Delay background cache write so audio playback gets full initial bandwidth.
+                                    tokio::time::sleep(Duration::from_secs(12)).await;
+                                    let still_playing = ctrl
+                                        .queue
+                                        .lock()
+                                        .ok()
+                                        .and_then(|q| q.current().map(|e| e.song.id == cs.id))
+                                        .unwrap_or(false);
+                                    if still_playing {
+                                        let _ = ctrl
+                                            .fetch_and_cache_stream(
+                                                &cs,
+                                                &url,
+                                                &headers,
+                                                &ext,
+                                                mime.as_deref(),
+                                            )
+                                            .await;
+                                    }
                                 },
                                 |_| Message::Noop,
                             ));
@@ -2140,8 +2196,10 @@ impl DesktopApp {
                             let _ = self.state.ctrl.song_cache.evict(&song_id);
                             return self.retry_resolve_stream(song, false);
                         }
-                        self.state
-                            .push_toast(format!("Could not play track (try another source): {e}"));
+                        let clean_err = metrolist_innertube::error::sanitize_error_urls(&e);
+                        self.state.push_toast(format!(
+                            "Could not play track (try another source): {clean_err}"
+                        ));
                         Task::none()
                     }
                 }
@@ -2230,7 +2288,28 @@ impl DesktopApp {
                 let key = metrolist_settings::keys::GLOBAL_LYRICS_OFFSET_MS;
                 let cur = self.state.ctrl.settings.get_i32(key, 0);
                 self.state.ctrl.settings.set_i32(key, cur + delta_ms);
+                self.state.lyrics_line_anim = 0.0;
                 Task::none()
+            }
+            Message::ResetLyricsOffset => {
+                self.state
+                    .ctrl
+                    .settings
+                    .set_i32(metrolist_settings::keys::GLOBAL_LYRICS_OFFSET_MS, 0);
+                self.state.lyrics_line_anim = 0.0;
+                self.scroll_to_active_lyric()
+            }
+            Message::ToggleLyricsAutoSync => {
+                self.state.lyrics_auto_sync = !self.state.lyrics_auto_sync;
+                if self.state.lyrics_auto_sync {
+                    return self.scroll_to_active_lyric();
+                }
+                Task::none()
+            }
+            Message::ResyncLyricsScroll => {
+                self.state.lyrics_auto_sync = true;
+                self.state.lyrics_line_anim = 0.0;
+                self.scroll_to_active_lyric()
             }
             Message::RefreshLyrics => {
                 self.rt.last_lyrics_song = None;
@@ -2314,7 +2393,11 @@ impl DesktopApp {
                 self.state.reload_library_snapshots();
                 match res {
                     Ok(_) => self.state.push_toast("Download complete"),
-                    Err(e) => self.state.push_toast(format!("Download failed: {e}")),
+                    Err(e) => {
+                        let clean_err = metrolist_innertube::error::sanitize_error_urls(&e);
+                        self.state
+                            .push_toast(format!("Download failed: {clean_err}"));
+                    }
                 }
                 Task::none()
             }
@@ -2469,6 +2552,83 @@ impl DesktopApp {
             // Player UI & Modals
             Message::ToggleFullscreenPlayer => {
                 self.state.fullscreen_player = !self.state.fullscreen_player;
+                self.state.fullscreen_anim = 0.0;
+                self.state.account_menu_open = false;
+                self.state.more_menu_open = false;
+                Task::none()
+            }
+            Message::ToggleAccountMenu => {
+                self.state.account_menu_open = !self.state.account_menu_open;
+                if self.state.account_menu_open {
+                    self.state.modal_anim = 0.0;
+                    self.state.search_overlay_open = false;
+                    self.state.more_menu_open = false;
+                }
+                Task::none()
+            }
+            Message::CloseAccountMenu => {
+                self.state.account_menu_open = false;
+                Task::none()
+            }
+            Message::SetMoreMenuOpen(open) => {
+                self.state.more_menu_open = open;
+                if open {
+                    self.state.modal_anim = 0.0;
+                    self.state.account_menu_open = false;
+                    self.state.search_overlay_open = false;
+                }
+                Task::none()
+            }
+            Message::StartRandomQueue => {
+                let mut pool: Vec<SongItem> = Vec::new();
+                let mut seen = HashSet::new();
+                if let Some(ref home) = self.state.home_page {
+                    for sec in &home.sections {
+                        for item in &sec.items {
+                            if let YTItem::Song(s) = item
+                                && seen.insert(s.id.clone())
+                            {
+                                pool.push(s.clone());
+                            }
+                        }
+                    }
+                }
+                if pool.is_empty() {
+                    for db_song in &self.state.lib_songs {
+                        if seen.insert(db_song.song.id.clone()) {
+                            pool.push(AppController::song_item_from_db(db_song));
+                        }
+                    }
+                }
+                if pool.is_empty() {
+                    self.state.push_toast("No tracks loaded yet to shuffle");
+                    return Task::none();
+                }
+                let mut seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                for i in (1..pool.len()).rev() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let j = (seed as usize) % (i + 1);
+                    pool.swap(i, j);
+                }
+                self.update(Message::PlaySongList {
+                    songs: pool,
+                    start_index: 0,
+                    source_title: Some("Speed dial shuffle".into()),
+                    playlist_id: None,
+                })
+            }
+            Message::ShareCurrentSong => {
+                if let Some(song) = self.state.current_song() {
+                    let url = format!("https://music.youtube.com/watch?v={}", song.id);
+                    self.state.push_toast("Copied song link to clipboard");
+                    return iced::clipboard::write(url);
+                }
+                self.state.push_toast("No song playing to share");
                 Task::none()
             }
             Message::SetRightPanel(mode) => {
@@ -2480,6 +2640,9 @@ impl DesktopApp {
                 Task::none()
             }
             Message::OpenModal(m) => {
+                self.state.account_menu_open = false;
+                self.state.more_menu_open = false;
+                self.state.modal_anim = 0.0;
                 if m == ModalOverlay::LogsViewer {
                     self.state.app_log_tail =
                         read_log_tail(&self.state.ctrl.paths.logs_dir().join("app.log"));
@@ -3627,6 +3790,70 @@ impl DesktopApp {
                 self.state.page_fade_anim = 1.0;
             }
         }
+        if self.state.home_fade_anim < 1.0 {
+            self.state.home_fade_anim = (self.state.home_fade_anim + dt * 3.4).min(1.0);
+            if self.state.home_fade_anim >= 0.999 {
+                self.state.home_fade_anim = 1.0;
+            }
+        }
+        if self.state.modal_anim < 1.0 {
+            self.state.modal_anim = (self.state.modal_anim + dt * 5.2).min(1.0);
+            if self.state.modal_anim >= 0.999 {
+                self.state.modal_anim = 1.0;
+            }
+        }
+        if self.state.fullscreen_anim < 1.0 {
+            self.state.fullscreen_anim = (self.state.fullscreen_anim + dt * 4.6).min(1.0);
+            if self.state.fullscreen_anim >= 0.999 {
+                self.state.fullscreen_anim = 1.0;
+            }
+        }
+        let target_search = if self.state.search_overlay_open {
+            1.0
+        } else {
+            0.0
+        };
+        self.state.search_expand_anim =
+            state::smooth_exp_lerp(self.state.search_expand_anim, target_search, 16.0, dt);
+        if (self.state.search_expand_anim - target_search).abs() <= 0.005 {
+            self.state.search_expand_anim = target_search;
+        }
+        if self.state.lyrics_line_anim < 1.0 {
+            self.state.lyrics_line_anim = (self.state.lyrics_line_anim + dt * 4.6).min(1.0);
+            if self.state.lyrics_line_anim >= 0.999 {
+                self.state.lyrics_line_anim = 1.0;
+            }
+        }
+        let mut lyrics_scroll_task: Option<Task<Message>> = None;
+        if self.state.right_panel == RightPanelMode::Lyrics
+            && self.state.lyrics_timing != metrolist_lyrics::LyricsTimingKind::Plain
+            && !self.state.parsed_lyrics.is_empty()
+        {
+            let active_idx = self.active_lyric_index();
+            if active_idx != self.state.lyrics_last_active_idx {
+                self.state.lyrics_last_active_idx = active_idx;
+                self.state.lyrics_line_anim = 0.0;
+                if self.state.lyrics_auto_sync {
+                    lyrics_scroll_task = Some(self.scroll_to_active_lyric());
+                }
+            }
+        }
+        if self.state.theme_blend_anim < 1.0 {
+            self.state.theme_blend_anim = (self.state.theme_blend_anim + dt * 2.6).min(1.0);
+            let eased = widgets::smooth_cubic_out(self.state.theme_blend_anim);
+            if self.state.theme_blend_anim >= 0.999 {
+                self.state.theme_blend_anim = 1.0;
+                self.state.active_scheme = self.state.target_scheme.clone();
+                self.state.theme_blend_from = self.state.active_scheme.clone();
+                self.state.active_theme = theme::iced_theme_from_scheme(&self.state.active_scheme);
+            } else {
+                self.state.active_scheme = metrolist_core::lerp_material_scheme(
+                    &self.state.theme_blend_from,
+                    &self.state.target_scheme,
+                    eased,
+                );
+            }
+        }
 
         // Smooth zero-reflow card hover easing (~180 ms rise / decay; auto-prunes settled entries)
         let active_hover = self.state.hovered_card_key.clone();
@@ -3688,10 +3915,11 @@ impl DesktopApp {
                 .as_ref()
                 .is_some_and(|(id, e)| id == &tid && e == err);
             if !already_shown {
-                let is_current = self
-                    .state
-                    .current_song()
-                    .is_some_and(|s| tid.is_empty() || s.id == tid);
+                let is_current = !self.state.stream_loading
+                    && self
+                        .state
+                        .current_song()
+                        .is_some_and(|s| !tid.is_empty() && s.id == tid);
                 let err_msg = err.clone();
                 self.state.last_telemetry_error_shown = Some((tid.clone(), err_msg.clone()));
                 let _ = self.state.ctrl.log_writer.append_line(
@@ -3704,8 +3932,19 @@ impl DesktopApp {
                         && let Some(song) = self.state.current_song().cloned()
                     {
                         self.state.stream_retry_count += 1;
+                        let is_po_cutoff = err_msg.contains("60001ms")
+                            || err_msg.contains("PO token")
+                            || err_msg.contains("attestation");
                         if let Some(cid) = self.state.active_stream_client_id.take() {
-                            self.state.ctrl.mark_stream_client_failed(&cid);
+                            if is_po_cutoff {
+                                self.state.ctrl.mark_stream_client_po_limited(&cid);
+                            } else {
+                                self.state.ctrl.mark_stream_client_failed(&cid);
+                            }
+                        }
+                        let cur_pos = self.state.telemetry.position_ms;
+                        if cur_pos > 1500 {
+                            self.state.pending_resume_ms = Some(cur_pos);
                         }
                         let _ = self.state.ctrl.song_cache.evict(&song.id);
                         return self.retry_resolve_stream(song, false);
@@ -3806,8 +4045,8 @@ impl DesktopApp {
                     |cnt| Message::SetI32Setting("pendingScrobbleUiCount", cnt as i32),
                 ));
             }
-            if dur > 15_000
-                && pos > (dur * 65 / 100)
+            if dur > 12_000
+                && (pos > 10_000 || pos > (dur * 20 / 100))
                 && self.rt.preloaded_song_id.as_deref() != Some(&song.id)
             {
                 self.rt.preloaded_song_id = Some(song.id.clone());
@@ -3840,6 +4079,9 @@ impl DesktopApp {
             self.update_playback_indicators();
         }
 
+        if let Some(t) = lyrics_scroll_task {
+            tasks.push(t);
+        }
         if tasks.is_empty() {
             Task::none()
         } else {
@@ -4055,7 +4297,9 @@ impl DesktopApp {
         match action {
             ShortcutAction::FocusSearch => {
                 self.state.search_overlay_open = true;
-                iced::widget::operation::focus("global-search-input")
+                self.state.search_expand_anim = self.state.search_expand_anim.max(0.16);
+                self.state.text_input_focused = true;
+                iced::widget::operation::focus("spotlight-search-input")
             }
             ShortcutAction::OpenSettings => {
                 self.state.modal = ModalOverlay::Settings(SettingsPageId::Appearance);
@@ -4134,6 +4378,10 @@ impl DesktopApp {
                 if self.state.search_overlay_open {
                     self.state.search_overlay_open = false;
                     Task::none()
+                } else if self.state.account_menu_open || self.state.more_menu_open {
+                    self.state.account_menu_open = false;
+                    self.state.more_menu_open = false;
+                    Task::none()
                 } else if self.state.modal != ModalOverlay::None {
                     self.state.modal = ModalOverlay::None;
                     Task::none()
@@ -4155,6 +4403,8 @@ impl DesktopApp {
             self.state.page_fade_anim = 0.0;
         }
         self.state.search_overlay_open = false;
+        self.state.account_menu_open = false;
+        self.state.more_menu_open = false;
         self.state.modal = ModalOverlay::None;
         self.state.fullscreen_player = false;
         self.ensure_destination_loaded(&dest)
@@ -4217,10 +4467,20 @@ impl DesktopApp {
                     Message::HomeLoaded,
                 )
             }
-            NavDestination::Explore => Task::perform(
-                async move { ctrl.youtube.explore().await.map_err(|e| e.to_string()) },
-                Message::ExploreLoaded,
-            ),
+            NavDestination::Explore => {
+                let filter_cfg =
+                    metrolist_core::filter::ContentFilterConfig::from_settings(&ctrl.settings);
+                Task::perform(
+                    async move {
+                        ctrl.youtube
+                            .explore()
+                            .await
+                            .map(|p| metrolist_core::filter::filter_browse_page(p, &filter_cfg))
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ExploreLoaded,
+                )
+            }
             NavDestination::Charts => Task::perform(
                 async move { ctrl.youtube.charts().await.map_err(|e| e.to_string()) },
                 Message::ChartsLoaded,
@@ -4454,19 +4714,18 @@ impl DesktopApp {
         self.stop_video_pipe();
         self.state.sponsorblock_segments.clear();
         self.state.translated_lyrics_lines.clear();
+        self.state.lyrics_last_active_idx = None;
+        self.state.lyrics_line_anim = 0.0;
         self.state.stream_loading = true;
         self.state.stream_retry_count = 0;
+        self.state.pending_resume_ms = None;
         self.state.active_stream_client_id = None;
         self.state.stream_client_confirmed = false;
         self.state.history_recorded_song_id = None;
         self.state.last_telemetry_error_shown = None;
         self.state.stream_request_id = self.state.stream_request_id.wrapping_add(1);
         let req_id = self.state.stream_request_id;
-        let want_video = self.state.video_mode_active
-            || self.state.ctrl.settings.get_bool(
-                metrolist_settings::keys::MUSIC_VIDEO_PLAYBACK_ENABLED,
-                false,
-            );
+        let want_video = self.state.video_mode_active;
 
         let mut tasks = Vec::new();
         let ctrl_stream = Arc::clone(&self.state.ctrl);
@@ -4476,8 +4735,7 @@ impl DesktopApp {
                 let mut res = ctrl_stream
                     .resolve_playback_source(&song_stream, want_video)
                     .await;
-                if res.is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if res.is_err() && want_video {
                     res = ctrl_stream
                         .resolve_playback_source(&song_stream, false)
                         .await;
@@ -4518,7 +4776,7 @@ impl DesktopApp {
         }
 
         // Build an Up Next queue line automatically so playback continues seamlessly after track 1.
-        let (locked, len, cur, sid, pl_id, cont) = {
+        let (locked, len, cur, sid, _pl_id, cont) = {
             let q = self.state.ctrl.queue.lock().expect("queue lock");
             (
                 q.is_locked(),
@@ -4551,18 +4809,10 @@ impl DesktopApp {
             let song_rad = song.clone();
             tasks.push(Task::perform(
                 async move {
-                    if let Some(ref tok) = cont
+                    if len > 1
+                        && let Some(ref tok) = cont
                         && let Ok((items, next_c)) =
                             ctrl_rad.youtube.next_up(None, None, None, Some(tok)).await
-                        && !items.is_empty()
-                    {
-                        return (sid, items, next_c);
-                    }
-                    if let Some(ref pid) = pl_id
-                        && let Ok((items, next_c)) = ctrl_rad
-                            .youtube
-                            .next_up(Some(&sid), Some(pid), None, None)
-                            .await
                         && !items.is_empty()
                     {
                         return (sid, items, next_c);
@@ -4591,7 +4841,6 @@ impl DesktopApp {
         let ctrl_stream = Arc::clone(&self.state.ctrl);
         Task::perform(
             async move {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 let res = ctrl_stream
                     .resolve_playback_source(&song, want_video)
                     .await
@@ -4812,7 +5061,7 @@ impl DesktopApp {
                         return (url, ImageHandle::from_bytes(Vec::new()), false);
                     };
                     let decoded = tokio::task::spawn_blocking(move || {
-                        assets::try_decode_resized_handle(&bytes, 128)
+                        assets::try_decode_resized_handle(&bytes, 256)
                     })
                     .await
                     .ok()
@@ -4841,26 +5090,28 @@ impl DesktopApp {
         Task::perform(
             async move {
                 let bytes_opt = ctrl.image_cache.fetch_or_get(&url).await;
-                let (seed, preblurred) = match bytes_opt {
+                let (seed, preblurred, hq_handle) = match bytes_opt {
                     Some(bytes) => {
                         let url_clone = url.clone();
                         tokio::task::spawn_blocking(move || {
                             let seed = metrolist_core::extract_seed_color_from_image_bytes(&bytes);
                             let preblurred =
                                 PreblurredArtwork::from_encoded_bytes(url_clone, &bytes);
-                            (seed, preblurred)
+                            let hq_handle = assets::try_decode_resized_handle(&bytes, 512);
+                            (seed, preblurred, hq_handle)
                         })
                         .await
-                        .unwrap_or((None, None))
+                        .unwrap_or((None, None, None))
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
-                (url, seed, preblurred)
+                (url, seed, preblurred, hq_handle)
             },
-            |(url, seed, preblurred)| Message::CoverEffectsReady {
+            |(url, seed, preblurred, hq_handle)| Message::CoverEffectsReady {
                 url,
                 seed,
                 preblurred,
+                hq_handle,
             },
         )
     }
@@ -5352,9 +5603,10 @@ impl DesktopApp {
                         .push_toast(format!("Opening YouTube Music track {video_id}..."));
                     Task::perform(
                         async move {
+                            let radio_pid = format!("RDAMVM{video_id}");
                             let song = ctrl
                                 .youtube
-                                .next_up(Some(&video_id), None, None, None)
+                                .next_up(Some(&video_id), Some(&radio_pid), None, None)
                                 .await
                                 .ok()
                                 .and_then(|(items, _)| items.into_iter().next());
@@ -5404,16 +5656,72 @@ impl DesktopApp {
         task.map(Message::MainWindowOpened)
     }
 
+    fn active_lyric_index(&self) -> Option<usize> {
+        if self.state.lyrics_timing == metrolist_lyrics::LyricsTimingKind::Plain
+            || self.state.parsed_lyrics.is_empty()
+        {
+            return None;
+        }
+        let track_off = self
+            .state
+            .current_lyrics
+            .as_ref()
+            .map(|l| l.offset_ms)
+            .unwrap_or(0);
+        let global_off = self
+            .state
+            .ctrl
+            .settings
+            .get_i32(metrolist_settings::keys::GLOBAL_LYRICS_OFFSET_MS, 0);
+        let pos_ms = self.state.telemetry.position_ms + i64::from(track_off + global_off);
+        self.state
+            .parsed_lyrics
+            .iter()
+            .enumerate()
+            .rfind(|(_, l)| pos_ms >= l.time)
+            .map(|(i, _)| i)
+    }
+
+    fn scroll_to_active_lyric(&self) -> Task<Message> {
+        let Some(idx) = self.active_lyric_index() else {
+            return Task::none();
+        };
+        let target_y = (idx as f32 * 52.0 - 140.0).max(0.0);
+        iced::widget::operation::scroll_to(
+            "lyrics-scroll",
+            iced::widget::scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: target_y,
+            },
+        )
+    }
+
     fn perform_clean_shutdown(&mut self) {
         self.stop_video_pipe();
-        if let Some(gw) = self.rt.discord_gateway.lock().expect("gw").take() {
-            gw.close();
+        if let Ok(mut tb) = self.rt.taskbar_slot.lock() {
+            tb.take();
         }
-        if let Some(lt) = self.rt.lt_client.lock().expect("lt").take() {
-            lt.close();
+        if let Ok(mut h) = self.rt.hwnd_slot.lock() {
+            *h = None;
         }
-        if let Some(px) = self.rt.cast_proxy.lock().expect("px").take() {
-            px.stop();
+        if let Ok(mut lh) = self.rt.lyrics_hwnd_slot.lock() {
+            *lh = None;
+        }
+        let _ = self.state.tray.take();
+        if let Ok(mut gw) = self.rt.discord_gateway.lock()
+            && let Some(client) = gw.take()
+        {
+            client.close();
+        }
+        if let Ok(mut lt) = self.rt.lt_client.lock()
+            && let Some(client) = lt.take()
+        {
+            client.close();
+        }
+        if let Ok(mut px) = self.rt.cast_proxy.lock()
+            && let Some(proxy) = px.take()
+        {
+            proxy.stop();
         }
         self.state.ctrl.clean_shutdown();
     }

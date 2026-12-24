@@ -1,14 +1,15 @@
+use std::collections::HashMap;
+
 use image::imageops::FilterType;
 use material_colors::color::Rgb;
 use material_colors::dynamic_color::Variant;
-use material_colors::quantize::{Quantizer, QuantizerCelebi};
+use material_colors::hct::Hct;
 use material_colors::scheme::Scheme;
-use material_colors::score::Score;
 use material_colors::theme::ThemeBuilder;
 use metrolist_settings::{SettingsStore, ThemeMode, ThemePaletteStyle};
 use metrolist_win::accent::{MatugenColorScheme, MatugenPalette};
 
-pub const DEFAULT_SEED_ARGB: u32 = 0xff42_85f4;
+pub const DEFAULT_SEED_ARGB: u32 = 0xff67_50a4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialScheme {
@@ -90,26 +91,198 @@ fn to_variant(style: ThemePaletteStyle) -> Variant {
     }
 }
 
-/// Quantizes encoded cover artwork bytes with `QuantizerCelebi` + `Score` to pick the dominant seed color.
+/// Matches Metrolist's `selectArtworkSeedColor`: samples bounded 96x96 opaque pixels,
+/// preserves saturated accent hues without Celebi neutralization, and scores candidates
+/// using Material HCT chroma + hue population (just like `Score.score`).
 pub fn extract_seed_color_from_image_bytes(bytes: &[u8]) -> Option<u32> {
     let img = image::load_from_memory(bytes).ok()?;
-    let small = if img.width() > 112 || img.height() > 112 {
-        img.resize(112, 112, FilterType::Triangle)
+    let small = if img.width() > 96 || img.height() > 96 {
+        img.resize(96, 96, FilterType::Triangle)
     } else {
         img
     };
     let rgba = small.to_rgba8();
-    let pixels: Vec<Rgb> = rgba
-        .pixels()
-        .filter(|p| p[3] >= 128)
-        .map(|p| Rgb::new(p[0], p[1], p[2]))
-        .collect();
-    if pixels.is_empty() {
+    let mut counts: HashMap<Rgb, u32> = HashMap::with_capacity(2048);
+
+    for p in rgba.pixels() {
+        if p[3] < 128 {
+            continue;
+        }
+        // Slight 3-bit bucketing keeps exact vibrant accents while grouping JPEG noise.
+        let r = p[0] & 0xf8;
+        let g = p[1] & 0xf8;
+        let b = p[2] & 0xf8;
+        *counts.entry(Rgb::new(r, g, b)).or_insert(0) += 1;
+    }
+    if counts.is_empty() {
         return None;
     }
-    let quantized = QuantizerCelebi::quantize(&pixels, 128);
-    let scored = Score::score(&quantized.color_to_count, Some(4), None, Some(true));
-    scored.first().copied().map(rgb_to_argb)
+
+    let mut hue_population = [0f64; 360];
+    let mut population_sum = 0.0f64;
+    let mut candidates: Vec<(Hct, Rgb)> = Vec::with_capacity(counts.len());
+    for (rgb, pop) in counts {
+        let hct: Hct = rgb.into();
+        let hue = (hct.get_hue().floor() as isize).rem_euclid(360) as usize;
+        hue_population[hue] += f64::from(pop);
+        population_sum += f64::from(pop);
+        if hct.get_chroma() >= 5.0 {
+            candidates.push((hct, rgb));
+        }
+    }
+    if population_sum <= 0.0 || candidates.is_empty() {
+        return Some(DEFAULT_SEED_ARGB);
+    }
+
+    let mut best_rgb = Rgb::from_u32(DEFAULT_SEED_ARGB);
+    let mut best_score = f64::NEG_INFINITY;
+    for (hct, rgb) in candidates {
+        let hue = (hct.get_hue().floor() as isize).rem_euclid(360) as usize;
+        let mut excited = 0.0f64;
+        for delta in -14isize..=14isize {
+            let neighbor = (hue as isize + delta).rem_euclid(360) as usize;
+            excited += hue_population[neighbor] / population_sum;
+        }
+        let prop_score = excited * 100.0 * 0.7;
+        let chroma_weight = if hct.get_chroma() < 48.0 { 0.1 } else { 0.3 };
+        let chroma_score = (hct.get_chroma() - 48.0) * chroma_weight;
+        let score = prop_score + chroma_score;
+        if score > best_score {
+            best_score = score;
+            best_rgb = rgb;
+        }
+    }
+    Some(rgb_to_argb(best_rgb))
+}
+
+/// Smoothly interpolates all colors between two `MaterialScheme` values for Metrolist-style
+/// animated artwork theme transitions.
+pub fn lerp_material_scheme(a: &MaterialScheme, b: &MaterialScheme, t: f32) -> MaterialScheme {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return a.clone();
+    }
+    if t >= 0.999 {
+        return b.clone();
+    }
+    MaterialScheme {
+        primary: blend_argb(a.primary, b.primary, t),
+        on_primary: blend_argb(a.on_primary, b.on_primary, t),
+        primary_container: blend_argb(a.primary_container, b.primary_container, t),
+        on_primary_container: blend_argb(a.on_primary_container, b.on_primary_container, t),
+        inverse_primary: blend_argb(a.inverse_primary, b.inverse_primary, t),
+        secondary: blend_argb(a.secondary, b.secondary, t),
+        on_secondary: blend_argb(a.on_secondary, b.on_secondary, t),
+        secondary_container: blend_argb(a.secondary_container, b.secondary_container, t),
+        on_secondary_container: blend_argb(a.on_secondary_container, b.on_secondary_container, t),
+        tertiary: blend_argb(a.tertiary, b.tertiary, t),
+        on_tertiary: blend_argb(a.on_tertiary, b.on_tertiary, t),
+        tertiary_container: blend_argb(a.tertiary_container, b.tertiary_container, t),
+        on_tertiary_container: blend_argb(a.on_tertiary_container, b.on_tertiary_container, t),
+        background: blend_argb(a.background, b.background, t),
+        on_background: blend_argb(a.on_background, b.on_background, t),
+        surface: blend_argb(a.surface, b.surface, t),
+        on_surface: blend_argb(a.on_surface, b.on_surface, t),
+        surface_variant: blend_argb(a.surface_variant, b.surface_variant, t),
+        on_surface_variant: blend_argb(a.on_surface_variant, b.on_surface_variant, t),
+        surface_container_lowest: blend_argb(
+            a.surface_container_lowest,
+            b.surface_container_lowest,
+            t,
+        ),
+        surface_container_low: blend_argb(a.surface_container_low, b.surface_container_low, t),
+        surface_container: blend_argb(a.surface_container, b.surface_container, t),
+        surface_container_high: blend_argb(a.surface_container_high, b.surface_container_high, t),
+        surface_container_highest: blend_argb(
+            a.surface_container_highest,
+            b.surface_container_highest,
+            t,
+        ),
+        outline: blend_argb(a.outline, b.outline, t),
+        outline_variant: blend_argb(a.outline_variant, b.outline_variant, t),
+        error: blend_argb(a.error, b.error, t),
+        on_error: blend_argb(a.on_error, b.on_error, t),
+        is_dark: b.is_dark,
+        pure_black: b.pure_black,
+        source_color: b.source_color,
+    }
+}
+
+/// Harmoniously blends neutral smoky-graphite dark surfaces with a gentle whisper
+/// of the song artwork seed color, matching Metrolist Desktop's cozy palette.
+fn tint_dark_surfaces(scheme: &mut MaterialScheme, seed_argb: u32, style: ThemePaletteStyle) {
+    if style == ThemePaletteStyle::MONOCHROME {
+        return;
+    }
+    let scale = |v: u32, mult: f32| -> u32 {
+        let ch = |shift: u32| -> u32 {
+            ((((v >> shift) & 0xff) as f32) * mult)
+                .round()
+                .clamp(0.0, 255.0) as u32
+        };
+        0xff00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    };
+    let strength = match style {
+        ThemePaletteStyle::VIBRANT | ThemePaletteStyle::EXPRESSIVE | ThemePaletteStyle::RAINBOW => {
+            1.15
+        }
+        ThemePaletteStyle::NEUTRAL => 0.45,
+        _ => 0.90,
+    };
+
+    // Cozy neutral smoky-graphite base layers (no harsh muddy brown/orange cast).
+    let base_lowest = 0xff10_1012;
+    let base_inner = 0xff12_1214;
+    let base_outer = 0xff1c_1c1f;
+    let base_card = 0xff26_262a;
+    let base_high = 0xff30_3035;
+    let base_highest = 0xff3a_3a40;
+    let base_outline = 0xff3e_3e45;
+
+    let tint_outer = scale(seed_argb, 0.16 * strength);
+    let tint_inner = scale(seed_argb, 0.08 * strength);
+    let tint_card = scale(seed_argb, 0.22 * strength);
+    let tint_high = scale(seed_argb, 0.29 * strength);
+
+    scheme.surface_container_lowest = blend_argb(
+        blend_argb(base_lowest, scheme.surface_container_lowest, 0.48),
+        tint_inner,
+        0.52,
+    );
+    scheme.background = blend_argb(
+        blend_argb(base_inner, scheme.background, 0.42),
+        tint_inner,
+        0.58,
+    );
+    scheme.surface = blend_argb(
+        blend_argb(base_inner, scheme.surface, 0.42),
+        tint_inner,
+        0.58,
+    );
+    scheme.surface_container_low = blend_argb(
+        blend_argb(base_outer, scheme.surface_container_low, 0.38),
+        tint_outer,
+        0.62,
+    );
+    scheme.surface_container = blend_argb(
+        blend_argb(base_card, scheme.surface_container, 0.40),
+        tint_card,
+        0.56,
+    );
+    scheme.surface_container_high = blend_argb(
+        blend_argb(base_high, scheme.surface_container_high, 0.42),
+        tint_high,
+        0.54,
+    );
+    scheme.surface_container_highest = blend_argb(
+        blend_argb(base_highest, scheme.surface_container_highest, 0.42),
+        tint_high,
+        0.54,
+    );
+    scheme.primary_container = blend_argb(scheme.primary_container, scale(seed_argb, 0.50), 0.30);
+    scheme.secondary_container =
+        blend_argb(scheme.secondary_container, scale(seed_argb, 0.46), 0.32);
+    scheme.outline_variant = blend_argb(base_outline, scale(seed_argb, 0.45), 0.28);
 }
 
 pub fn generate_material_scheme(
@@ -164,6 +337,8 @@ pub fn generate_material_scheme(
 
     if dark && pure_black {
         apply_pure_black(&mut out);
+    } else if dark {
+        tint_dark_surfaces(&mut out, seed_argb, style);
     }
     out
 }
@@ -209,6 +384,12 @@ pub fn scheme_from_matugen(
     };
     if dark && pure_black {
         apply_pure_black(&mut out);
+    } else if dark {
+        tint_dark_surfaces(
+            &mut out,
+            matugen.source_color,
+            ThemePaletteStyle::TONAL_SPOT,
+        );
     }
     out
 }

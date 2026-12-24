@@ -50,6 +50,7 @@ pub enum AutoPlaylistKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavDestination {
     Home,
+    #[allow(dead_code)]
     Explore,
     Charts,
     Library,
@@ -145,6 +146,7 @@ pub enum SettingsPageId {
 }
 
 impl SettingsPageId {
+    #[allow(dead_code)]
     pub const ALL_VISIBLE: &'static [Self] = &[
         Self::Appearance,
         Self::AppearanceNavigation,
@@ -363,6 +365,7 @@ pub enum Message {
         url: String,
         seed: Option<u32>,
         preblurred: Option<PreblurredArtwork>,
+        hq_handle: Option<ImageHandle>,
     },
 
     // Playback & Queue
@@ -399,6 +402,9 @@ pub enum Message {
     LyricsTranslated(String, Result<Vec<String>, String>),
     RequestTranslateLyrics,
     AdjustLyricsOffset(i32),
+    ResetLyricsOffset,
+    ToggleLyricsAutoSync,
+    ResyncLyricsScroll,
     RefreshLyrics,
     SeekToMs(i64),
     ToggleVideoMode,
@@ -430,6 +436,11 @@ pub enum Message {
 
     // Player UI & Modals
     ToggleFullscreenPlayer,
+    ToggleAccountMenu,
+    CloseAccountMenu,
+    SetMoreMenuOpen(bool),
+    StartRandomQueue,
+    ShareCurrentSong,
     SetRightPanel(RightPanelMode),
     OpenModal(ModalOverlay),
     CloseModal,
@@ -572,10 +583,14 @@ pub struct DesktopAppState {
     pub windows_accent: Option<u32>,
     pub windows_dark: bool,
     pub active_scheme: MaterialScheme,
+    pub target_scheme: MaterialScheme,
+    pub theme_blend_from: MaterialScheme,
+    pub theme_blend_anim: f32,
     pub active_theme: iced::Theme,
     pub current_preblurred: Option<PreblurredArtwork>,
     pub previous_preblurred: Option<PreblurredArtwork>,
     pub current_preblurred_img: Option<ImageHandle>,
+    pub current_art_hq: Option<(String, ImageHandle)>,
     pub software_renderer: bool,
     pub artwork_crossfade: f32,
     pub cover_handles: HashMap<String, ImageHandle>,
@@ -598,6 +613,10 @@ pub struct DesktopAppState {
     pub right_panel_anim: f32,
     pub toast_anim: f32,
     pub page_fade_anim: f32,
+    pub home_fade_anim: f32,
+    pub modal_anim: f32,
+    pub fullscreen_anim: f32,
+    pub search_expand_anim: f32,
 
     // Navigation & Screens
     pub destination: NavDestination,
@@ -630,6 +649,8 @@ pub struct DesktopAppState {
     pub search_suggestions: Vec<String>,
     pub search_suggested_items: Vec<YTItem>,
     pub search_overlay_open: bool,
+    pub account_menu_open: bool,
+    pub more_menu_open: bool,
     pub search_loading: bool,
     pub search_loading_more: bool,
     pub browse_loading_key: Option<String>,
@@ -672,6 +693,7 @@ pub struct DesktopAppState {
     pub stream_request_id: u64,
     pub stream_loading: bool,
     pub stream_retry_count: u8,
+    pub pending_resume_ms: Option<i64>,
     pub active_stream_client_id: Option<String>,
     pub stream_client_confirmed: bool,
     pub last_telemetry_error_shown: Option<(String, String)>,
@@ -682,6 +704,9 @@ pub struct DesktopAppState {
     pub lyrics_timing: LyricsTimingKind,
     pub translated_lyrics_lines: Vec<String>,
     pub lyrics_loading: bool,
+    pub lyrics_auto_sync: bool,
+    pub lyrics_last_active_idx: Option<usize>,
+    pub lyrics_line_anim: f32,
     pub sponsorblock_segments: Vec<SponsorBlockSegment>,
     pub playback_speed: f32,
     pub playback_pitch: f32,
@@ -751,8 +776,18 @@ impl DesktopAppState {
             })
     }
 
+    pub fn cover_for_song_hq(&self, song: &SongItem) -> Option<ImageHandle> {
+        let url = song_thumbnail_url(song);
+        if let Some((ref hq_url, ref handle)) = self.current_art_hq
+            && url.as_deref() == Some(hq_url.as_str())
+        {
+            return Some(handle.clone());
+        }
+        self.cover_for_song(song)
+    }
+
     pub fn sidebar_target_width(&self) -> f32 {
-        if self.sidebar_collapsed { 66.0 } else { 220.0 }
+        if self.sidebar_collapsed { 86.0 } else { 228.0 }
     }
 
     pub fn hover_progress(&self, key: &str) -> f32 {
@@ -785,6 +820,7 @@ impl DesktopAppState {
             1.0
         };
         let target_wv = if self.telemetry.is_playing { 1.0 } else { 0.0 };
+        let target_search = if self.search_overlay_open { 1.0 } else { 0.0 };
         let active_hover = self.hovered_card_key.as_deref();
         let hovering_in_flight = self.hover_anims.iter().any(|(k, &v)| {
             let target = if active_hover == Some(k.as_str()) {
@@ -800,9 +836,15 @@ impl DesktopAppState {
             || self.search_loading_more
             || self.browse_loading_key.is_some()
             || self.lyrics_loading
+            || self.lyrics_line_anim < 0.999
             || hovering_in_flight
             || self.artwork_crossfade < 0.999
             || self.page_fade_anim < 0.999
+            || self.home_fade_anim < 0.999
+            || self.modal_anim < 0.999
+            || self.fullscreen_anim < 0.999
+            || (self.search_expand_anim - target_search).abs() > 0.005
+            || self.theme_blend_anim < 0.999
             || (self.sidebar_width_anim - target_sb).abs() > 0.5
             || (self.right_panel_anim - target_rp).abs() > 0.005
             || (self.wave_amplitude_anim - target_wv).abs() > 0.005
@@ -857,8 +899,8 @@ impl DesktopAppState {
             return false;
         };
         self.stream_loading
-            || self.telemetry.error.is_some()
-            || self.telemetry.track_id.as_deref() != Some(song.id.as_str())
+            || (self.telemetry.is_playing
+                && self.telemetry.track_id.as_deref() != Some(song.id.as_str()))
     }
 
     pub fn insert_cover_handle(&mut self, url: String, handle: ImageHandle) {
@@ -889,14 +931,29 @@ impl DesktopAppState {
     }
 
     pub fn refresh_palette(&mut self) {
-        self.active_scheme = resolve_active_palette(
+        let next = resolve_active_palette(
             &self.ctrl.settings,
             self.dynamic_seed_argb,
             self.matugen_palette.as_ref(),
             self.windows_accent,
             self.windows_dark,
         );
-        self.active_theme = crate::theme::iced_theme_from_scheme(&self.active_scheme);
+        let reduce_motion = self
+            .ctrl
+            .settings
+            .get_bool(metrolist_settings::keys::REDUCE_MOTION, false);
+        if next != self.target_scheme {
+            self.target_scheme = next.clone();
+            if reduce_motion {
+                self.active_scheme = next;
+                self.theme_blend_from = self.active_scheme.clone();
+                self.theme_blend_anim = 1.0;
+                self.active_theme = crate::theme::iced_theme_from_scheme(&self.active_scheme);
+            } else {
+                self.theme_blend_from = self.active_scheme.clone();
+                self.theme_blend_anim = 0.0;
+            }
+        }
     }
 
     pub fn push_toast(&mut self, msg: impl Into<String>) {

@@ -1,71 +1,157 @@
 use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, row, scrollable, text,
+    Column, Row, Space, button, column, container, mouse_area, row, scrollable, stack, text,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use metrolist_core::{AppController, apply_artist_alias};
 use metrolist_innertube::models::{BrowseItem, HomeSection, SearchFilter, SongItem, YTItem};
 
 use crate::icons::{Icon, render_icon};
 use crate::state::{DesktopAppState, Message, ModalOverlay, NavDestination, browse_destination};
 use crate::theme::{
-    MetroColors, ghost_btn, list_row_btn, mix_color, outlined_card_style, surface_container_style,
-    thin_scrollable_style, tonal_btn,
+    MetroColors, connected_pill_btn, ghost_btn, list_row_btn, mix_color, outlined_card_style,
+    surface_container_style, thin_scrollable_style, tonal_btn, ui_font_weight,
 };
 use crate::widgets::{
     cover_art_widget, ellipsize, format_duration_secs, hover_card, loading_indicator_row,
-    pill_badge, smooth_cubic_out, virtual_window_range,
+    pill_badge, skeleton_home_grid, skeleton_search_list, smooth_cubic_out, virtual_window_range,
 };
 
 pub fn view_home<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, Message> {
-    let mut col = Column::new().spacing(18).padding([4, 8]);
+    let mut col = Column::new().spacing(20).padding(Padding {
+        top: 6.0,
+        right: 4.0,
+        bottom: 18.0,
+        left: 4.0,
+    });
 
-    // Header + Chips
-    let mut header_row = Row::new().spacing(8).align_y(Alignment::Center);
-    header_row = header_row.push(text("Home").size(24).color(c.on_background));
-    header_row = header_row.push(Space::new().width(Length::Fill));
-    header_row = header_row.push(
-        button(
-            row![
-                render_icon(Icon::Refresh, 16.0, c.on_secondary_container),
-                text("Refresh").size(12),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 12])
-        .style(tonal_btn(c.clone(), false, 18.0))
-        .on_press(Message::HomeChipSelected(None, None)),
-    );
-    col = col.push(header_row);
+    let filter_cfg = metrolist_core::ContentFilterConfig::from_settings(&state.ctrl.settings);
 
-    // Mood / Activity Filter Chips
+    // Mood / Activity Filter Chips (matches Metrolist 14.2.0 top strip)
     if let Some(ref home) = state.home_page
         && !home.chips.is_empty()
     {
         let mut chip_row = Row::new().spacing(8).align_y(Alignment::Center);
         for chip in &home.chips {
+            if filter_cfg.hide_podcasts && chip.title.eq_ignore_ascii_case("Podcasts") {
+                continue;
+            }
             let selected = state.active_home_chip.as_deref() == Some(&chip.title);
+            let chip_bg = if selected {
+                c.secondary_container
+            } else {
+                mix_color(c.background, c.surface_container_high, 0.72)
+            };
+            let chip_fg = if selected {
+                c.on_secondary_container
+            } else {
+                c.on_surface
+            };
             chip_row = chip_row.push(
-                button(text(&chip.title).size(12))
-                    .padding([6, 14])
-                    .style(tonal_btn(c.clone(), selected, 16.0))
-                    .on_press(Message::HomeChipSelected(
-                        Some(chip.title.clone()),
-                        chip.params.clone(),
-                    )),
+                button(
+                    text(&chip.title)
+                        .size(14)
+                        .font(ui_font_weight(iced::font::Weight::Medium))
+                        .color(chip_fg),
+                )
+                .padding([9, 18])
+                .style(connected_pill_btn(chip_bg, chip_fg, 14.0.into()))
+                .on_press(Message::HomeChipSelected(
+                    Some(chip.title.clone()),
+                    chip.params.clone(),
+                )),
             );
         }
         col = col.push(
             scrollable(chip_row)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new()
+                        .width(0.0)
+                        .margin(0.0)
+                        .scroller_width(0.0),
+                ))
                 .style(thin_scrollable_style(c.clone())),
         );
     }
 
-    // Pinned Speed Dial shelf (if items pinned)
-    if !state.speed_dial.is_empty() {
-        let mut sd_grid = Row::new().spacing(12);
-        for item in state.speed_dial.iter().take(12) {
+    // Build Speed dial song pool (pinned SpeedDial + unique Home songs for full 2-row grid)
+    let mut sd_songs: Vec<SongItem> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    if let Some(ref home) = state.home_page {
+        for sec in &home.sections {
+            for it in &sec.items {
+                if let YTItem::Song(s) = it
+                    && seen_ids.insert(s.id.clone())
+                {
+                    sd_songs.push(s.clone());
+                }
+            }
+        }
+    }
+
+    // Speed dial 2-row horizontal grid with 5-dot Dice shuffle tile
+    let show_speed_dial = !state.speed_dial.is_empty() || !sd_songs.is_empty();
+    if show_speed_dial {
+        let sd_header = row![
+            text("Speed dial")
+                .size(30)
+                .font(ui_font_weight(iced::font::Weight::Semibold))
+                .color(c.primary),
+            Space::new().width(Length::Fill),
+            button(
+                container(render_icon(Icon::Forward, 20.0, c.on_primary))
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(connected_pill_btn(c.primary, c.on_primary, 20.0.into()))
+            .on_press(Message::StartRandomQueue),
+        ]
+        .align_y(Alignment::Center);
+
+        let tile_size = 172.0f32;
+        let tile_radius = 16.0f32;
+
+        // Build ordered tile cards (Slot 0 = 5-dot Dice card)
+        let mut tiles: Vec<Element<'a, Message>> = Vec::new();
+        let dot_color = mix_color(c.primary, Color::WHITE, 0.55);
+        let dot = || {
+            container(Space::new())
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(24.0))
+                .style(surface_container_style(dot_color, 12.0))
+        };
+        let dice_card = button(
+            container(
+                column![
+                    row![dot(), Space::new().width(Length::Fill), dot()].width(Length::Fixed(98.0)),
+                    Space::new().height(Length::Fill),
+                    container(dot())
+                        .width(Length::Fixed(98.0))
+                        .align_x(Alignment::Center),
+                    Space::new().height(Length::Fill),
+                    row![dot(), Space::new().width(Length::Fill), dot()].width(Length::Fixed(98.0)),
+                ]
+                .height(Length::Fixed(98.0))
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fixed(tile_size))
+            .height(Length::Fixed(tile_size))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(connected_pill_btn(
+            c.primary_container,
+            c.on_primary_container,
+            tile_radius.into(),
+        ))
+        .on_press(Message::StartRandomQueue);
+        tiles.push(dice_card.into());
+
+        // Add pinned speed dial items first (limit 8), then fill with home songs up to 18 total
+        for item in state.speed_dial.iter().take(8) {
             let thumb = item
                 .thumbnail_url
                 .as_deref()
@@ -85,59 +171,70 @@ pub fn view_home<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a,
                 },
                 _ => NavDestination::Search(item.title.clone()),
             };
-            let sd_id = item.id.clone();
-            sd_grid = sd_grid.push(
-                container(
-                    column![
-                        mouse_area(
-                            column![
-                                cover_art_widget(thumb, 118.0, 12.0, &item.title, c),
-                                container(
-                                    text(ellipsize(&item.title, 18))
-                                        .size(13)
-                                        .wrapping(text::Wrapping::None)
-                                        .color(c.on_surface),
-                                )
-                                .width(Length::Fixed(118.0))
-                                .clip(true),
-                                container(
-                                    text(ellipsize(item.subtitle.as_deref().unwrap_or(""), 22))
-                                        .size(11)
-                                        .wrapping(text::Wrapping::None)
-                                        .color(c.on_surface_variant),
-                                )
-                                .width(Length::Fixed(118.0))
-                                .clip(true),
-                            ]
-                            .spacing(6)
-                            .width(Length::Fixed(126.0)),
-                        )
-                        .on_press(Message::Navigate(nav_msg)),
-                        button(text("Unpin").size(10).color(c.on_surface_variant))
-                            .padding([2, 6])
-                            .style(ghost_btn(c.clone(), 6.0))
-                            .on_press(Message::UnpinSpeedDial(sd_id)),
-                    ]
-                    .spacing(4),
-                )
-                .padding(8)
-                .style(surface_container_style(c.surface_container_low, 14.0)),
-            );
+            tiles.push(speed_dial_tile(
+                thumb,
+                &item.title,
+                c,
+                Message::Navigate(nav_msg),
+                Some(Message::UnpinSpeedDial(item.id.clone())),
+                None,
+            ));
         }
-        col = col.push(text("Speed Dial").size(18).color(c.on_surface));
+
+        let remaining = 18usize.saturating_sub(tiles.len());
+        for song in sd_songs.iter().take(remaining) {
+            let thumb = state.cover_for_song(song);
+            let hkey = format!("sd:{}", song.id);
+            let hover_t = smooth_cubic_out(state.hover_progress(&hkey));
+            tiles.push(speed_dial_tile(
+                thumb,
+                &song.title,
+                c,
+                Message::PlaySongList {
+                    songs: vec![song.clone()],
+                    start_index: 0,
+                    source_title: Some("Speed dial radio".into()),
+                    playlist_id: Some(format!("RDAMVM{}", song.id)),
+                },
+                None,
+                Some((hkey, hover_t)),
+            ));
+        }
+
+        let mut row1 = Row::new().spacing(12);
+        let mut row2 = Row::new().spacing(12);
+        for (idx, tile) in tiles.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                row1 = row1.push(tile);
+            } else {
+                row2 = row2.push(tile);
+            }
+        }
+
+        let grid = column![row1, row2].spacing(12).padding(Padding {
+            top: 0.0,
+            right: 4.0,
+            bottom: 8.0,
+            left: 0.0,
+        });
         col = col.push(
-            scrollable(sd_grid)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
-                .style(thin_scrollable_style(c.clone())),
+            column![
+                sd_header,
+                scrollable(grid)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new()
+                            .width(0.0)
+                            .margin(0.0)
+                            .scroller_width(0.0),
+                    ))
+                    .style(thin_scrollable_style(c.clone())),
+            ]
+            .spacing(14),
         );
     }
 
     if state.home_loading && state.home_page.is_none() {
-        col = col.push(loading_indicator_row(
-            c,
-            "Loading personalized home shelves...",
-            state.spin_phase,
-        ));
+        col = col.push(skeleton_home_grid(c, state.elapsed_secs));
     } else if let Some(ref home) = state.home_page {
         if home.sections.is_empty() {
             col = col.push(
@@ -161,10 +258,189 @@ pub fn view_home<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a,
         }
     }
 
-    scrollable(col)
+    let reduce_motion = state
+        .ctrl
+        .settings
+        .get_bool(metrolist_settings::keys::REDUCE_MOTION, false);
+    let fade_t = if reduce_motion {
+        1.0
+    } else {
+        smooth_cubic_out(state.home_fade_anim)
+    };
+    let content: Element<'a, Message> = scrollable(col)
         .height(Length::Fill)
         .style(thin_scrollable_style(c.clone()))
+        .into();
+
+    if fade_t < 0.999 {
+        let rise_px = (1.0 - fade_t) * 16.0;
+        let veil_bg = Color {
+            a: (1.0 - fade_t) * 0.85,
+            ..c.background
+        };
+        stack![
+            container(
+                column![Space::new().height(Length::Fixed(rise_px)), content].height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true),
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(veil_bg)),
+                    ..Default::default()
+                }),
+        ]
         .into()
+    } else {
+        content
+    }
+}
+
+fn speed_dial_tile<'a>(
+    thumb: Option<iced::widget::image::Handle>,
+    title: &str,
+    c: &MetroColors,
+    msg: Message,
+    unpin_msg: Option<Message>,
+    hover: Option<(String, f32)>,
+) -> Element<'a, Message> {
+    let size = 172.0f32;
+    let radius = 16.0f32;
+    let hover_t = hover.as_ref().map(|(_, t)| *t).unwrap_or(0.0);
+    let scrim_alpha = 0.56 + 0.16 * hover_t;
+    let scrim = container(
+        text(ellipsize(title, 22))
+            .size(14)
+            .font(ui_font_weight(iced::font::Weight::Medium))
+            .wrapping(text::Wrapping::None)
+            .color(Color::WHITE),
+    )
+    .width(Length::Fixed(size))
+    .padding(Padding {
+        top: 10.0,
+        right: 10.0,
+        bottom: 8.0,
+        left: 10.0,
+    })
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            0.0,
+            0.0,
+            0.0,
+            scrim_alpha,
+        ))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: iced::border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: radius,
+                bottom_left: radius,
+            },
+        },
+        ..Default::default()
+    });
+
+    let mut layers: Vec<Element<'a, Message>> = vec![
+        cover_art_widget(thumb, size, radius, title, c),
+        container(scrim)
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_y(iced::Bottom)
+            .into(),
+    ];
+
+    if hover_t > 0.02 {
+        // Metrolist-style soft white wash over the song artwork on hover
+        layers.push(
+            container(Space::new())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.22 * hover_t,
+                    ))),
+                    border: Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.35 * hover_t),
+                        width: 1.5,
+                        radius: radius.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        );
+        let play_pill = container(render_icon(Icon::Play, 18.0, c.on_primary))
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(38.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(surface_container_style(
+                Color {
+                    a: 0.94 * hover_t,
+                    ..c.primary
+                },
+                19.0,
+            ));
+        layers.push(
+            container(play_pill)
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .align_x(Alignment::End)
+                .align_y(iced::Bottom)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 38.0,
+                    left: 0.0,
+                })
+                .into(),
+        );
+    }
+
+    if let Some(um) = unpin_msg {
+        layers.push(
+            container(
+                button(render_icon(Icon::Close, 12.0, Color::WHITE))
+                    .padding(4)
+                    .style(connected_pill_btn(
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                        Color::WHITE,
+                        10.0.into(),
+                    ))
+                    .on_press(um),
+            )
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_x(Alignment::End)
+            .align_y(iced::Top)
+            .padding(6)
+            .into(),
+        );
+    }
+
+    let card = container(stack(layers))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .clip(true)
+        .style(surface_container_style(c.surface_container, radius));
+
+    let area = mouse_area(card)
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_press(msg);
+    if let Some((hkey, _)) = hover {
+        area.on_enter(Message::CardHoverChanged(hkey.clone(), true))
+            .on_exit(Message::CardHoverChanged(hkey, false))
+            .into()
+    } else {
+        area.into()
+    }
 }
 
 pub fn view_home_section<'a>(
@@ -173,7 +449,12 @@ pub fn view_home_section<'a>(
     sec: &'a HomeSection,
 ) -> Element<'a, Message> {
     let mut header = Row::new().align_y(Alignment::Center).spacing(8);
-    header = header.push(text(&sec.title).size(18).color(c.on_surface));
+    header = header.push(
+        text(&sec.title)
+            .size(22)
+            .font(ui_font_weight(iced::font::Weight::Semibold))
+            .color(c.on_surface),
+    );
     header = header.push(Space::new().width(Length::Fill));
 
     let section_songs: Vec<SongItem> = sec
@@ -226,7 +507,12 @@ pub fn view_home_section<'a>(
         return column![header, grid].spacing(10).into();
     }
 
-    let mut shelf = Row::new().spacing(12);
+    let mut shelf = Row::new().spacing(12).padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 6.0,
+        left: 0.0,
+    });
     for (idx, item) in sec.items.iter().enumerate() {
         shelf = shelf.push(view_yt_item_card(state, c, item, sec, idx));
     }
@@ -234,7 +520,12 @@ pub fn view_home_section<'a>(
     column![
         header,
         scrollable(shelf)
-            .direction(scrollable::Direction::Horizontal(Default::default()))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(0.0)
+                    .margin(0.0)
+                    .scroller_width(0.0),
+            ))
             .style(thin_scrollable_style(c.clone())),
     ]
     .spacing(10)
@@ -353,25 +644,13 @@ pub fn view_yt_item_card<'a>(
                     format!("Video · {sub}")
                 };
             }
-            let songs: Vec<SongItem> = sec
-                .items
-                .iter()
-                .filter_map(|it| match it {
-                    YTItem::Song(x) => Some(x.clone()),
-                    _ => None,
-                })
-                .collect();
-            let target_idx = songs
-                .iter()
-                .position(|x| x.id == s.id)
-                .unwrap_or(idx_in_sec.min(songs.len().saturating_sub(1)));
             (
                 sub,
                 Message::PlaySongList {
-                    songs,
-                    start_index: target_idx,
+                    songs: vec![s.clone()],
+                    start_index: 0,
                     source_title: Some(sec.title.clone()),
-                    playlist_id: sec.browse_id.clone(),
+                    playlist_id: (!s.is_local).then(|| format!("RDAMVM{}", s.id)),
                 },
             )
         }
@@ -438,37 +717,63 @@ pub fn view_yt_item_card<'a>(
     };
 
     let art_radius = if matches!(item, YTItem::Artist(_)) {
-        70.0
+        78.0
     } else {
-        12.0
+        14.0
     };
 
     let item_pin = item.clone();
     let card_key = format!("yt:{}:{}:{idx_in_sec}", sec.title, title);
     let hover_t = state.hover_progress(&card_key);
+    let art_el: Element<'a, Message> = if hover_t > 0.02 {
+        stack![
+            cover_art_widget(thumb, 156.0, art_radius, &title, c),
+            container(Space::new())
+                .width(Length::Fixed(156.0))
+                .height(Length::Fixed(156.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        0.22 * hover_t,
+                    ))),
+                    border: Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.28 * hover_t),
+                        width: 1.0,
+                        radius: art_radius.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .into()
+    } else {
+        cover_art_widget(thumb, 156.0, art_radius, &title, c)
+    };
     let card_content: Element<'a, Message> = column![
         mouse_area(
             column![
-                cover_art_widget(thumb, 140.0, art_radius, &title, c),
+                art_el,
                 container(
-                    text(ellipsize(&title, 20))
-                        .size(13)
+                    text(ellipsize(&title, 22))
+                        .size(14)
+                        .font(ui_font_weight(iced::font::Weight::Medium))
                         .wrapping(text::Wrapping::None)
                         .color(c.on_surface),
                 )
-                .width(Length::Fixed(140.0))
+                .width(Length::Fixed(156.0))
                 .clip(true),
                 container(
-                    text(ellipsize(&subtitle, 23))
-                        .size(11)
+                    text(ellipsize(&subtitle, 24))
+                        .size(12)
                         .wrapping(text::Wrapping::None)
                         .color(c.on_surface_variant),
                 )
-                .width(Length::Fixed(140.0))
+                .width(Length::Fixed(156.0))
                 .clip(true),
             ]
             .spacing(6)
-            .width(Length::Fixed(140.0)),
+            .width(Length::Fixed(156.0)),
         )
         .interaction(iced::mouse::Interaction::Pointer)
         .on_press(msg),
@@ -487,6 +792,7 @@ pub fn view_yt_item_card<'a>(
     hover_card(c, hover_t, card_key, 14.0, 10, card_content, None, true)
 }
 
+#[allow(dead_code)]
 pub fn view_explore<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, Message> {
     let mut col = Column::new().spacing(18).padding([4, 8]);
     col = col.push(
@@ -513,10 +819,45 @@ pub fn view_explore<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<
         ));
     }
 
-    scrollable(col)
+    let reduce_motion = state
+        .ctrl
+        .settings
+        .get_bool(metrolist_settings::keys::REDUCE_MOTION, false);
+    let fade_t = if reduce_motion {
+        1.0
+    } else {
+        smooth_cubic_out(state.home_fade_anim)
+    };
+    let content: Element<'a, Message> = scrollable(col)
         .height(Length::Fill)
         .style(thin_scrollable_style(c.clone()))
+        .into();
+
+    if fade_t < 0.999 {
+        let rise_px = (1.0 - fade_t) * 16.0;
+        let veil_bg = Color {
+            a: (1.0 - fade_t) * 0.85,
+            ..c.background
+        };
+        stack![
+            container(
+                column![Space::new().height(Length::Fixed(rise_px)), content].height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true),
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(veil_bg)),
+                    ..Default::default()
+                }),
+        ]
         .into()
+    } else {
+        content
+    }
 }
 
 pub fn view_charts<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, Message> {
@@ -535,10 +876,45 @@ pub fn view_charts<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
         ));
     }
 
-    scrollable(col)
+    let reduce_motion = state
+        .ctrl
+        .settings
+        .get_bool(metrolist_settings::keys::REDUCE_MOTION, false);
+    let fade_t = if reduce_motion {
+        1.0
+    } else {
+        smooth_cubic_out(state.home_fade_anim)
+    };
+    let content: Element<'a, Message> = scrollable(col)
         .height(Length::Fill)
         .style(thin_scrollable_style(c.clone()))
+        .into();
+
+    if fade_t < 0.999 {
+        let rise_px = (1.0 - fade_t) * 16.0;
+        let veil_bg = Color {
+            a: (1.0 - fade_t) * 0.85,
+            ..c.background
+        };
+        stack![
+            container(
+                column![Space::new().height(Length::Fixed(rise_px)), content].height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true),
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(veil_bg)),
+                    ..Default::default()
+                }),
+        ]
         .into()
+    } else {
+        content
+    }
 }
 
 pub fn view_search<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'a, Message> {
@@ -581,7 +957,12 @@ pub fn view_search<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
     }
     col = col.push(
         scrollable(chips)
-            .direction(scrollable::Direction::Horizontal(Default::default()))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(0.0)
+                    .margin(0.0)
+                    .scroller_width(0.0),
+            ))
             .style(thin_scrollable_style(c.clone())),
     );
 
@@ -616,38 +997,44 @@ pub fn view_search<'a>(state: &'a DesktopAppState, c: &MetroColors) -> Element<'
             );
         }
         if !state.search_history.is_empty() {
-            let mut hist_row = Row::new().spacing(8).align_y(Alignment::Center);
-            hist_row = hist_row.push(text("Recent:").size(12).color(c.on_surface_variant));
-            for q in state.search_history.iter().take(10) {
-                hist_row = hist_row.push(
-                    button(text(q).size(12))
-                        .padding([5, 10])
-                        .style(tonal_btn(c.clone(), false, 14.0))
-                        .on_press(Message::Navigate(NavDestination::Search(q.clone()))),
+            let mut recent_col = Column::new().spacing(4);
+            recent_col = recent_col.push(
+                row![
+                    text("Recent searches").size(26).color(c.primary),
+                    Space::new().width(Length::Fill),
+                    button(render_icon(Icon::Close, 20.0, c.on_surface_variant))
+                        .padding(6)
+                        .style(ghost_btn(c.clone(), 16.0))
+                        .on_press(Message::ClearSearchHistory),
+                ]
+                .align_y(Alignment::Center),
+            );
+            recent_col = recent_col.push(Space::new().height(Length::Fixed(6.0)));
+            for q in state.search_history.iter().take(12) {
+                recent_col = recent_col.push(
+                    button(
+                        row![
+                            render_icon(Icon::History, 18.0, c.on_surface_variant),
+                            Space::new().width(Length::Fixed(14.0)),
+                            text(q).size(14).color(c.on_surface).width(Length::Fill),
+                            render_icon(Icon::NorthWest, 16.0, c.on_surface_variant),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([11, 10])
+                    .style(ghost_btn(c.clone(), 10.0))
+                    .on_press(Message::Navigate(NavDestination::Search(q.clone()))),
                 );
             }
-            hist_row = hist_row.push(
-                button(text("Clear").size(12))
-                    .padding([5, 10])
-                    .style(ghost_btn(c.clone(), 10.0))
-                    .on_press(Message::ClearSearchHistory),
-            );
-            col = col.push(
-                scrollable(hist_row)
-                    .direction(scrollable::Direction::Horizontal(Default::default()))
-                    .style(thin_scrollable_style(c.clone())),
-            );
+            col = col.push(recent_col);
         }
     }
 
     let mut enable_virtual_scroll = false;
 
     if state.search_loading {
-        col = col.push(loading_indicator_row(
-            c,
-            "Searching YouTube Music...",
-            state.spin_phase,
-        ));
+        col = col.push(skeleton_search_list(c, state.elapsed_secs));
     } else if let Some(ref filtered_page) = state.search_filtered_page {
         let total_items: usize = filtered_page.sections.iter().map(|s| s.items.len()).sum();
         if total_items == 0 {
@@ -1025,6 +1412,8 @@ fn view_search_items_list_windowed<'a>(
                 text_col = text_col.push(container(sub_row).width(Length::Fill).clip(true));
 
                 let heading_str = heading.to_string();
+                let row_hkey = format!("sr:{}:{}", heading_str, s_clone.id);
+                let row_ht = smooth_cubic_out(state.hover_progress(&row_hkey));
                 let s_next = s_clone.clone();
                 let s_end = s_clone.clone();
                 let s_dl = s_clone.clone();
@@ -1035,8 +1424,39 @@ fn view_search_items_list_windowed<'a>(
                     } else {
                         (list_clone, idx)
                     };
+                let row_thumb: Element<'a, Message> = if row_ht > 0.02 {
+                    stack![
+                        cover_art_widget(thumb, 46.0, 8.0, &s.title, c),
+                        container(render_icon(
+                            Icon::Play,
+                            18.0,
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.95 * row_ht),
+                        ))
+                        .width(Length::Fixed(46.0))
+                        .height(Length::Fixed(46.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                1.0,
+                                1.0,
+                                1.0,
+                                0.24 * row_ht,
+                            ))),
+                            border: Border {
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.30 * row_ht),
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    ]
+                    .into()
+                } else {
+                    cover_art_widget(thumb, 46.0, 8.0, &s.title, c)
+                };
                 let row_content = row![
-                    cover_art_widget(thumb, 46.0, 8.0, &s.title, c),
+                    row_thumb,
                     Space::new().width(Length::Fixed(12.0)),
                     container(text_col).width(Length::Fill).clip(true),
                     text(dur).size(12).color(c.on_surface_variant),
@@ -1062,17 +1482,21 @@ fn view_search_items_list_windowed<'a>(
                 .spacing(4)
                 .align_y(Alignment::Center);
                 col = col.push(
-                    button(row_content)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(SEARCH_ROW_HEIGHT))
-                        .padding([6, 10])
-                        .style(list_row_btn(c.clone(), is_current, 10.0))
-                        .on_press(Message::PlaySongList {
-                            songs: play_songs,
-                            start_index: play_idx,
-                            source_title: Some(heading_str),
-                            playlist_id: None,
-                        }),
+                    mouse_area(
+                        button(row_content)
+                            .width(Length::Fill)
+                            .height(Length::Fixed(SEARCH_ROW_HEIGHT))
+                            .padding([6, 10])
+                            .style(list_row_btn(c.clone(), is_current, 10.0))
+                            .on_press(Message::PlaySongList {
+                                songs: play_songs,
+                                start_index: play_idx,
+                                source_title: Some(heading_str),
+                                playlist_id: None,
+                            }),
+                    )
+                    .on_enter(Message::CardHoverChanged(row_hkey.clone(), true))
+                    .on_exit(Message::CardHoverChanged(row_hkey, false)),
                 );
             }
             YTItem::Album(a) => {

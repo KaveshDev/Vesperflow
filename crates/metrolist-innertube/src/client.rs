@@ -226,10 +226,25 @@ impl InnerTubeClient {
         if let Some(obj) = body.as_object_mut()
             && !obj.contains_key("context")
         {
-            let on_behalf = session.delegated_session_id.as_deref();
+            let on_behalf = if set_login && client.login_supported {
+                session.delegated_session_id.as_deref()
+            } else {
+                None
+            };
             obj.insert(
                 "context".into(),
                 client.context_json(&session.locale, session.visitor_data.as_deref(), on_behalf),
+            );
+        }
+
+        if std::env::var_os("SABR_TRACE").is_some() && endpoint == "player" {
+            eprintln!(
+                "[PLAYER REQ {}] url={url} login={set_login} cookies={include_account_cookies} gl={:?} hl={:?} vd_len={} on_behalf={}",
+                client.id,
+                session.locale.gl,
+                session.locale.hl,
+                session.visitor_data.as_deref().map_or(0, str::len),
+                set_login && client.login_supported && session.delegated_session_id.is_some()
             );
         }
 
@@ -384,12 +399,15 @@ impl InnerTubeClient {
         if let Some(c) = continuation {
             obj.insert("continuation".into(), json!(c));
         }
+        // Use unauthenticated search context so Google account watch-history / regional
+        // devotional bias cannot hijack global song queries (e.g. "Mala" -> "MALA (feat. Anuel AA)"
+        // while Hindi/regional songs still rank #1 when searched by name).
         self.post_endpoint(
             client,
             "search",
             body,
-            self.session_snapshot().use_login_for_browse,
-            true,
+            false,
+            false,
             &[],
             MAX_API_RESPONSE_BYTES,
         )
@@ -405,8 +423,8 @@ impl InnerTubeClient {
             client,
             "music/get_search_suggestions",
             json!({ "input": input }),
-            self.session_snapshot().use_login_for_browse,
-            true,
+            false,
+            false,
             &[],
             MAX_API_RESPONSE_BYTES,
         )

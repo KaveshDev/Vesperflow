@@ -54,7 +54,11 @@ impl From<&MaterialScheme> for MetroColors {
             on_background: scheme_color(s.on_background),
             surface: scheme_color(s.surface),
             on_surface: scheme_color(s.on_surface),
-            on_surface_variant: scheme_color(s.on_surface_variant),
+            on_surface_variant: mix_color(
+                scheme_color(s.on_surface_variant),
+                scheme_color(s.on_surface),
+                0.28,
+            ),
             surface_container_lowest: scheme_color(s.surface_container_lowest),
             surface_container_low: scheme_color(s.surface_container_low),
             surface_container: scheme_color(s.surface_container),
@@ -89,6 +93,82 @@ pub fn surface_container_style(bg: Color, radius: f32) -> impl Fn(&Theme) -> con
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: radius.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn surface_radius_style(
+    bg: Color,
+    radius: iced::border::Radius,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn ui_font_weight(weight: iced::font::Weight) -> iced::Font {
+    iced::Font {
+        weight,
+        ..if cfg!(target_os = "windows") {
+            iced::Font::with_name("Segoe UI")
+        } else {
+            iced::Font::DEFAULT
+        }
+    }
+}
+
+pub fn connected_pill_btn(
+    bg: Color,
+    fg: Color,
+    radius: iced::border::Radius,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let cur_bg = match status {
+            button::Status::Hovered => mix_color(bg, fg, 0.14),
+            button::Status::Pressed => mix_color(bg, fg, 0.24),
+            button::Status::Disabled => Color { a: 0.35, ..bg },
+            button::Status::Active => bg,
+        };
+        let cur_fg = match status {
+            button::Status::Hovered => mix_color(fg, Color::WHITE, 0.12),
+            _ => fg,
+        };
+        button::Style {
+            background: Some(Background::Color(cur_bg)),
+            text_color: cur_fg,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn connected_card_style(
+    bg: Color,
+    top_r: f32,
+    bot_r: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: iced::border::Radius {
+                top_left: top_r,
+                top_right: top_r,
+                bottom_right: bot_r,
+                bottom_left: bot_r,
+            },
         },
         ..Default::default()
     }
@@ -276,6 +356,7 @@ pub fn outlined_btn(
     }
 }
 
+#[allow(dead_code)]
 pub fn nav_item_btn(
     c: MetroColors,
     active: bool,
@@ -350,16 +431,41 @@ pub fn thin_scrollable_style(
 ) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
     move |theme, status| {
         let mut s = scrollable::default(theme, status);
+        let hovered = matches!(
+            status,
+            scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
+        );
+        let alpha = if hovered { 0.42 } else { 0.16 };
         s.vertical_rail.background = Some(Background::Color(Color::TRANSPARENT));
+        s.vertical_rail.border = Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
+        };
         s.vertical_rail.scroller.background = Background::Color(Color {
-            a: 0.25,
+            a: alpha,
             ..c.on_surface_variant
         });
+        s.vertical_rail.scroller.border = Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
+        };
         s.horizontal_rail.background = Some(Background::Color(Color::TRANSPARENT));
+        s.horizontal_rail.border = Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
+        };
         s.horizontal_rail.scroller.background = Background::Color(Color {
-            a: 0.25,
+            a: if hovered { 0.34 } else { 0.0 },
             ..c.on_surface_variant
         });
+        s.horizontal_rail.scroller.border = Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
+        };
         s
     }
 }

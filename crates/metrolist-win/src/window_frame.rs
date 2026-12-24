@@ -49,10 +49,10 @@ mod imp {
         THBF_DISABLED, THBF_ENABLED, THUMBBUTTON, TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, CreateIconFromResourceEx, DestroyIcon, GWL_EXSTYLE, GWLP_WNDPROC,
-        GetWindowLongPtrW, HICON, LR_DEFAULTSIZE, LR_SHARED, RegisterWindowMessageW, SendMessageW,
-        SetWindowLongPtrW, WM_COMMAND, WM_SETICON, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        CallWindowProcW, CreateIconFromResourceEx, DefWindowProcW, DestroyIcon, GWL_EXSTYLE,
+        GWLP_WNDPROC, GetWindowLongPtrW, HICON, IsWindow, LR_DEFAULTSIZE, LR_SHARED,
+        RegisterWindowMessageW, SendMessageW, SetWindowLongPtrW, WM_COMMAND, WM_NCDESTROY,
+        WM_SETICON, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
     use windows::core::HSTRING;
 
@@ -222,16 +222,23 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         let key = hwnd.0 as isize;
-        let info = {
-            let guard = registry().lock().expect("taskbar hook registry");
-            guard.get(&key).map(|e| {
-                (
-                    e.prev_proc,
-                    e.taskbar_created_msg,
-                    e.tx.clone(),
-                    e.reinit_tx.clone(),
-                )
-            })
+        let info = if let Ok(mut guard) = registry().lock() {
+            if msg == WM_NCDESTROY {
+                guard
+                    .remove(&key)
+                    .map(|e| (e.prev_proc, e.taskbar_created_msg, e.tx, e.reinit_tx))
+            } else {
+                guard.get(&key).map(|e| {
+                    (
+                        e.prev_proc,
+                        e.taskbar_created_msg,
+                        e.tx.clone(),
+                        e.reinit_tx.clone(),
+                    )
+                })
+            }
+        } else {
+            None
         };
         if let Some((prev_proc, created_msg, tx, reinit_tx)) = info {
             if msg == WM_COMMAND {
@@ -255,7 +262,7 @@ mod imp {
             let orig: WNDPROC = unsafe { std::mem::transmute(prev_proc) };
             return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
         }
-        LRESULT(0)
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     enum TaskbarReq {
@@ -425,17 +432,24 @@ mod imp {
 
     impl Drop for WindowsTaskbarController {
         fn drop(&mut self) {
-            let _ = self.req_tx.send(TaskbarReq::Shutdown);
-            let removed = {
-                let mut guard = registry().lock().expect("taskbar hook registry");
-                guard.remove(&self.hwnd_raw)
-            };
+            // Unsubclass first on the UI thread while HWND is valid; never block-join the COM STA
+            // thread from the UI thread (avoids cross-thread SendMessage deadlock during teardown).
+            let removed = registry()
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&self.hwnd_raw));
             if let Some(entry) = removed {
                 let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
                 unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, entry.prev_proc);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+                        if cur == taskbar_wnd_proc as *const () as isize {
+                            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, entry.prev_proc);
+                        }
+                    }
                 }
             }
+            let _ = self.req_tx.send(TaskbarReq::Shutdown);
         }
     }
 

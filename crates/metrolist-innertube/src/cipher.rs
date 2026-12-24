@@ -134,6 +134,22 @@ impl YouTubeCipherService {
         Ok(out)
     }
 
+    /// Deobfuscates the `n` throttle/auth parameter on a standalone streaming URL (such as `serverAbrStreamingUrl`).
+    pub async fn deobfuscate_url_n(&self, player_url: &str, url: &str) -> Result<String> {
+        let Some((range_start, range_end, challenge)) = find_n_param(url) else {
+            return Ok(url.to_string());
+        };
+        if !is_approved_media_url(url) {
+            return Ok(url.to_string());
+        }
+        let prog = self.load_program(player_url).await?;
+        let Some(fn_name) = prog.n_fn_name.as_deref() else {
+            return Ok(url.to_string());
+        };
+        let solved = eval_unary_string_fn(&prog.js_code, fn_name, &challenge)?;
+        Ok(replace_query_range(url, range_start, range_end, &solved))
+    }
+
     async fn load_program(&self, raw_player_url: &str) -> Result<CachedPlayerProgram> {
         let canonical = canonical_player_url(raw_player_url)?;
         if let Some(hit) = self
@@ -213,7 +229,7 @@ pub fn is_approved_media_url(url: &str) -> bool {
 }
 
 pub fn extract_sts(js: &str) -> Option<i64> {
-    let re = Regex::new(r"(?:signatureTimestamp|sts)\s*:\s*(\d{5,6})").unwrap();
+    let re = Regex::new(r"(?:signatureTimestamp|sts)\s*:\s*(\d{5,9})").unwrap();
     re.captures(js)?.get(1)?.as_str().parse().ok()
 }
 
