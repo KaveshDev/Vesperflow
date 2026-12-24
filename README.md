@@ -1,12 +1,12 @@
 <div style="display: flex; gap: 1rem; align-items: center;">
-  <img src="assets/metrowave-icon.png" alt="Metrowave app icon" width="160" height="160" />
+  <img src="assets/metrowave-icon.png" alt="VesperFlow app icon" width="160" height="160" />
   <div>
-    <h1>Metrowave</h1>
-    <h3>A Material Design YouTube Music client for Android and Windows, powered by Rust</h3>
+    <h1>VesperFlow</h1>
+    <h3>A fast, low-memory YouTube Music client for Windows and Android, powered by Rust</h3>
     <p>
-      <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/v/release/KaveshDev/Metrowave?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
-      <a href="https://github.com/KaveshDev/Metrowave"><img src="https://img.shields.io/badge/LICENSE-GPL--3.0-ea580c?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
-      <a href="https://github.com/KaveshDev/Metrowave/releases"><img src="https://img.shields.io/github/downloads/KaveshDev/Metrowave/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
+      <a href="https://github.com/KaveshDev/Vesperflow/releases"><img src="https://img.shields.io/github/v/release/KaveshDev/Vesperflow?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
+      <a href="https://github.com/KaveshDev/Vesperflow"><img src="https://img.shields.io/badge/LICENSE-GPL--3.0-ea580c?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
+      <a href="https://github.com/KaveshDev/Vesperflow/releases"><img src="https://img.shields.io/github/downloads/KaveshDev/Vesperflow/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
     </p>
   </div>
 </div>
@@ -15,8 +15,8 @@
 
 > [!WARNING]
 > <details>
->   <summary>The use of Metrowave to access YouTube Music may violate YouTube's Terms of Service.</summary>
->   <p>You use Metrowave at your own risk. You are solely responsible for any consequences. Metrowave's contributors are not liable for damages, claims, or actions against your account.</p>
+>   <summary>The use of VesperFlow to access YouTube Music may violate YouTube's Terms of Service.</summary>
+>   <p>You use VesperFlow at your own risk. You are solely responsible for any consequences. VesperFlow's contributors are not liable for damages, claims, or actions against your account.</p>
 > </details>
 >
 > YouTube Music is region-restricted. If the service is unavailable in your region, you may need a [VPN or proxy in a supported region](https://one.one.one.one/) to use the app. [Changing your DNS](https://developers.cloudflare.com/1.1.1.1/setup/) can bypass some blocks.
@@ -37,14 +37,16 @@
 </div>
 
 - YouTube Music playback with or without signing in
-- No ads, background playback, and fast startup
+- Direct HTTP `206` Opus streaming on Windows with fast startup, instant forward/backward Range seeking, and no 60s cutoff
+- Low resource footprint on Windows (~196 MB RAM, ~0% idle CPU with `wgpu`)
 - Material 3 Expressive design (floating navigation bar, pill mini-player, full player with artwork-tinted gradients)
-- Synchronized lyrics (LRC, TTML, MLX) with word-by-word animation, progressive blur, romanization, and translation
+- Synchronized lyrics (LRC, TTML, MLX) with heard-frame clock sync, word-by-word bubble animation, romanization, translation, and manual offset controls
 - Gapless auto-advancing radio queues (`RDAMVM`) tailored to your listening mood
+- One-click Spotlight search overlay that prioritizes official songs
 - First-launch personalization wizard (country/region, favorite songs & artists, preferred genres/vibes)
 - Content filters to hide podcasts, episodes, and non-music clutter by default
 - Song recognition screen with microphone capture
-- Offline downloads (chunked HTTP downloads) with one-tap export to `Music/Metrowave/`
+- Offline downloads (chunked HTTP downloads) with one-tap export to `Music/VesperFlow/`
 - 12-band parametric equalizer, AutoEq headphone database, audio normalization, and silence skipping
 - Multiple themes: AMOLED Black, Dark Slate, Light, System, Material You, Album-Art Dynamic colors, and accent presets
 - SponsorBlock auto-skip, Discord Rich Presence, Last.fm & ListenBrainz scrobbling, Listen Together, and casting support
@@ -58,13 +60,13 @@
 <h3>Android</h3>
 <p><sub>Android 8+ (arm64-v8a)</sub></p>
 <p>
-  <a href="https://github.com/KaveshDev/Metrowave/releases/latest"><img src="https://img.shields.io/badge/Android-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=0d1117" alt="Download Android APK" /></a>
+  <a href="https://github.com/KaveshDev/Vesperflow/releases/latest"><img src="https://img.shields.io/badge/Android-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=0d1117" alt="Download Android APK" /></a>
 </p>
 
 <h3>Windows</h3>
-<p><sub>Windows 10/11 (x64) · low CPU &amp; RAM native Rust client</sub></p>
+<p><sub>Windows 10/11 (x64) · <code>VesperFlow-v3.0.0.exe</code> / <code>VesperFlow-Setup-3.0.0.exe</code></sub></p>
 <p>
-  <a href="https://github.com/KaveshDev/Metrowave/releases/latest"><img src="https://img.shields.io/badge/Windows-EXE%20%2F%20Setup-0078D6?style=for-the-badge&logo=windows&logoColor=white&labelColor=0d1117" alt="Download Windows build" /></a>
+  <a href="https://github.com/KaveshDev/Vesperflow/releases/latest"><img src="https://img.shields.io/badge/Windows-EXE%20%2F%20Setup-0078D6?style=for-the-badge&logo=windows&logoColor=white&labelColor=0d1117" alt="Download Windows build" /></a>
 </p>
 
 </div>
