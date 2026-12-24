@@ -23,7 +23,7 @@
 
 <div align="center">
 
-<h2>Screenshots</h2>
+<h2>Android Screenshots</h2>
 
 <img src="assets/screenshots/android_home.jpg" alt="Home screen" width="23%" />
 <img src="assets/screenshots/android_library.jpg" alt="Library screen" width="23%" />
